@@ -2,6 +2,14 @@
 
 A Windows EXE software that connects to a 3D printer via **ESP32 38-Pin Development Board** using **Bluetooth Serial (SPP)** only.
 
+## ⬇️ Download (no Python needed)
+
+Grab the latest pre-built Windows EXE from the **Releases** page:
+
+**👉 [Download 3DPrinterController.exe](https://github.com/xbnikhil/3d-printer-controller/releases/latest)**
+
+Every push to `main` automatically builds a fresh EXE via GitHub Actions and publishes it as a release.
+
 ## How It Works
 
 ```
