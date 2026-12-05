@@ -1,0 +1,49 @@
+name: Build Windows EXE
+
+# Runs automatically when code is pushed to main, or manually from the Actions tab.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        working-directory: EXE_Software
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build EXE with PyInstaller
+        working-directory: EXE_Software
+        run: |
+          pyinstaller --onefile --windowed --name "3DPrinterController" main.py
+
+      - name: Upload EXE as build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3DPrinterController
+          path: EXE_Software/dist/3DPrinterController.exe
+
+      - name: Publish Release with EXE
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: "Build ${{ github.run_number }}"
+          body: |
+            Automatic Windows EXE build from commit ${{ github.sha }}.
+            Download `3DPrinterController.exe` below and run it — no Python install required.
+          files: EXE_Software/dist/3DPrinterController.exe

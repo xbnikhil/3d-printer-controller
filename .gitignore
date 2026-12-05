@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# PyInstaller build output
+build/
+dist/
+!EXE_Software/3DPrinterController.spec
+
+# Generated G-code / models (don't commit large files)
+*.gcode
+*.stl
+*.3mf
+*.obj
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
