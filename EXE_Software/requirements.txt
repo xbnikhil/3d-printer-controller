@@ -2,3 +2,4 @@ pyserial>=3.5
 Pillow>=10.0.0
 numpy>=1.24.0
 numpy-stl>=3.0.0
+moderngl>=5.10.0

@@ -12,11 +12,11 @@ Every push to `main` automatically builds a fresh EXE via GitHub Actions and pub
 
 ## Features
 
-- **Bright light UI** with a rounded segmented tab bar (Home / Upload / Preview / Print)
+- **Bright light UI** with an 8px rounded window shell and segmented tab bar (Home / Upload / Preview / Print)
 - **Crisp high-DPI rendering** — native pixels and scaled layout on 125% / 150% displays
-- **Smooth built-in 3D viewer** — solid shaded rendering with orbit, zoom, pan, spin, wireframe and reset
-- **Dense STL support** — full detail up to 400k triangles, progressive chunked refinement above it, so million-triangle models stay solid and smooth
-- **Upload & slice** STL, OBJ and 3MF models with the built-in G-code slicer
+- **GPU-accelerated 3D viewer** — OpenGL full-detail rendering, 4x MSAA, smooth orbit / zoom / pan / spin, with a software fallback
+- **Dense mesh support** — full detail on GPU; vertex-clustered fallback for machines without OpenGL
+- **Upload & slice** STL, OBJ and 3MF models, including multi-part 3MF project files
 - **Bluetooth SPP printing** with live console, progress, pause / resume / stop
 - **Standalone EXE** — download and run, no Python install required
 
@@ -60,7 +60,7 @@ Project 3D/
 ### Software
 - Arduino IDE (for ESP32 firmware)
 - Python 3.9+ (for EXE software)
-- `pyserial`, `Pillow`, `numpy`, `numpy-stl`, `tkinter` (usually built-in with Python)
+- `pyserial`, `Pillow`, `numpy`, `numpy-stl`, `moderngl`, `tkinter` (usually built-in with Python)
 
 ## Quick Start
 

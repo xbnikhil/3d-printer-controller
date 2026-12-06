@@ -31,15 +31,45 @@ def _enable_hidpi():
 
 _enable_hidpi()
 
+
+def _round_window_corners(root):
+    """Ask Windows 11 DWM for 8px rounded window corners."""
+    if sys.platform != "win32":
+        return
+    try:
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        if not hwnd:
+            hwnd = root.winfo_id()
+        pref = ctypes.c_int(2)  # DWMWCP_ROUND
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+        border = ctypes.c_uint(0x00F0E4DB)  # COLORREF for a soft edge
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, 34, ctypes.byref(border), ctypes.sizeof(border))
+    except Exception:
+        pass
+
+
 # Add local folder to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from connection import BluetoothPrinterConnection
 from gcode_sender import GCodeSender
 
+# Keep native math libraries from reserving large per-thread buffers.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 # Pillow / numpy are required for the modern viewer
 from PIL import Image, ImageTk, ImageDraw, ImageFont
 import numpy as np
+
+try:
+    import moderngl
+    MODERNGL_AVAILABLE = True
+except Exception:
+    MODERNGL_AVAILABLE = False
 
 try:
     from stl import mesh
@@ -107,83 +137,166 @@ def _3mf_transform(text):
     ], dtype=np.float64)
 
 
-def _3mf_vectors(path):
-    with zipfile.ZipFile(path) as z:
-        names = set(z.namelist())
-        model_name = None
-        if "_rels/.rels" in names:
-            try:
-                rels = ET.fromstring(z.read("_rels/.rels"))
-                for rel in rels:
-                    if (rel.get("Type", "").endswith("/3dmodel")
-                            and rel.get("Target", "").lstrip("/") in names):
-                        model_name = rel.get("Target", "").lstrip("/")
-                        break
-            except Exception:
-                pass
-        if model_name is None:
-            models = [n for n in names if n.lower().endswith(".model")]
-            if not models:
-                raise ValueError("3MF archive has no 3D model part")
-            model_name = models[0]
-        root = ET.fromstring(z.read(model_name))
+def _3mf_local(tag):
+    return tag.rsplit("}", 1)[-1]
 
-    ns = _3MF_NS if root.tag.startswith("{") else ""
-    scale = _3MF_UNIT_MM.get(root.get("unit", "millimeter").lower(), 1.0)
+
+def _3mf_attr(element, name):
+    for key, value in element.attrib.items():
+        if key.rsplit("}", 1)[-1] == name:
+            return value
+    return None
+
+
+def _3mf_parse_part(data):
+    try:
+        text = data.decode("utf-8-sig")
+    except Exception:
+        text = data.decode("utf-8", errors="ignore")
+    root = ET.fromstring(text)
+    scale = _3MF_UNIT_MM.get(
+        (_3mf_attr(root, "unit") or "millimeter").lower(), 1.0)
     objects = {}
-    for obj in root.iter(ns + "object"):
-        oid = obj.get("id")
-        mesh_el = obj.find(ns + "mesh")
+    for element in root.iter():
+        if _3mf_local(element.tag) != "object":
+            continue
+        oid = _3mf_attr(element, "id")
+        mesh_el = None
+        comp_el = None
+        for child in element:
+            local = _3mf_local(child.tag)
+            if local == "mesh":
+                mesh_el = child
+            elif local == "components":
+                comp_el = child
         if mesh_el is not None:
-            v_el = mesh_el.find(ns + "vertices")
-            t_el = mesh_el.find(ns + "triangles")
             verts = []
-            if v_el is not None:
-                for v in v_el:
-                    verts.append((float(v.get("x")), float(v.get("y")),
-                                  float(v.get("z"))))
             tris = []
-            if t_el is not None:
-                for t in t_el:
-                    tris.append((int(t.get("v1")), int(t.get("v2")),
-                                 int(t.get("v3"))))
+            for node in mesh_el.iter():
+                local = _3mf_local(node.tag)
+                if local == "vertex":
+                    verts.append((float(_3mf_attr(node, "x")),
+                                  float(_3mf_attr(node, "y")),
+                                  float(_3mf_attr(node, "z"))))
+                elif local == "triangle":
+                    tris.append((int(_3mf_attr(node, "v1")),
+                                 int(_3mf_attr(node, "v2")),
+                                 int(_3mf_attr(node, "v3"))))
             objects[oid] = ("mesh", np.asarray(verts, dtype=np.float64),
                             np.asarray(tris, dtype=np.int64))
         else:
             comps = []
-            comp_el = obj.find(ns + "components")
             if comp_el is not None:
-                for c in comp_el:
-                    comps.append((c.get("objectid"), c.get("transform")))
+                for comp in comp_el:
+                    if _3mf_local(comp.tag) != "component":
+                        continue
+                    comps.append((_3mf_attr(comp, "objectid"),
+                                  _3mf_attr(comp, "transform"),
+                                  _3mf_attr(comp, "path")))
             objects[oid] = ("components", comps)
 
     items = []
-    build = root.find(ns + "build")
-    if build is not None:
-        for item in build:
-            items.append((item.get("objectid"), item.get("transform")))
-    if not items:
-        items = [(oid, None) for oid, o in objects.items() if o[0] == "mesh"]
+    for element in root.iter():
+        if _3mf_local(element.tag) != "build":
+            continue
+        for item in element:
+            if _3mf_local(item.tag) == "item":
+                items.append((_3mf_attr(item, "objectid"),
+                              _3mf_attr(item, "transform"),
+                              _3mf_attr(item, "path")))
+    return {"objects": objects, "items": items, "scale": scale}
+
+
+def _3mf_mesh_world(obj, matrix, scale):
+    verts, tris = obj[1], obj[2]
+    if len(verts) == 0 or len(tris) == 0:
+        return None
+    valid = ((tris >= 0).all(axis=1) & (tris < len(verts)).all(axis=1))
+    tris = tris[valid]
+    if len(tris) == 0:
+        return None
+    v4 = np.hstack([verts, np.ones((len(verts), 1))])
+    world = (v4 @ matrix)[:, :3] * scale
+    return world[tris.reshape(-1)].reshape(-1, 3, 3)
+
+
+def _3mf_vectors(path):
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        model_names = [n for n in names if n.lower().endswith(".model")]
+        if not model_names:
+            raise ValueError("3MF archive has no 3D model part")
+
+        primary = None
+        if "_rels/.rels" in names:
+            try:
+                rels = ET.fromstring(z.read("_rels/.rels"))
+                for rel in rels:
+                    target = (rel.get("Target", "") or "").lstrip("/")
+                    if rel.get("Type", "").endswith("/3dmodel") and target in names:
+                        primary = target
+                        break
+            except Exception:
+                pass
+        if primary is None:
+            primary = ("3D/3dmodel.model" if "3D/3dmodel.model" in names
+                       else model_names[0])
+
+        parts = {}
+        for name in set(model_names + [primary]):
+            try:
+                parts[name] = _3mf_parse_part(z.read(name))
+            except Exception:
+                continue
+
+    def resolve_part(candidate, fallback):
+        if not candidate:
+            return fallback
+        candidate = candidate.replace("\\", "/").lstrip("/")
+        if candidate in parts:
+            return candidate
+        base = candidate.rsplit("/", 1)[-1]
+        for key in parts:
+            if key.rsplit("/", 1)[-1] == base:
+                return key
+        return fallback
 
     chunks = []
 
-    def add_object(oid, matrix, depth=0):
-        if depth > 24 or oid not in objects:
+    def add_object(part, oid, matrix, depth=0):
+        if depth > 24:
             return
-        kind = objects[oid]
-        if kind[0] == "mesh":
-            verts, tris = kind[1], kind[2]
-            if len(verts) == 0 or len(tris) == 0:
-                return
-            v4 = np.hstack([verts, np.ones((len(verts), 1))])
-            world = (v4 @ matrix)[:, :3] * scale
-            chunks.append(world[tris.reshape(-1)].reshape(-1, 3, 3))
-        else:
-            for child, transform in kind[1]:
-                add_object(child, _3mf_transform(transform) @ matrix, depth + 1)
+        info = parts.get(part)
+        if not info:
+            return
+        obj = info["objects"].get(oid)
+        if not obj:
+            return
+        if obj[0] == "mesh":
+            chunk = _3mf_mesh_world(obj, matrix, info["scale"])
+            if chunk is not None:
+                chunks.append(chunk)
+            return
+        for child, transform, comp_path in obj[1]:
+            target = resolve_part(comp_path, part)
+            add_object(target, child,
+                       _3mf_transform(transform) @ matrix, depth + 1)
 
-    for oid, transform in items:
-        add_object(oid, _3mf_transform(transform))
+    info = parts.get(primary)
+    if info:
+        for oid, transform, item_path in info["items"]:
+            target = resolve_part(item_path, primary)
+            add_object(target, oid, _3mf_transform(transform))
+
+    # Some project files keep meshes in sibling parts and do not list them in
+    # the primary build. Flatten every mesh as a final fallback.
+    if not chunks:
+        for part, pinfo in parts.items():
+            for obj in pinfo["objects"].values():
+                if obj[0] == "mesh":
+                    chunk = _3mf_mesh_world(obj, np.eye(4), pinfo["scale"])
+                    if chunk is not None:
+                        chunks.append(chunk)
 
     if not chunks:
         raise ValueError("3MF file contains no triangles")
@@ -350,7 +463,7 @@ def round_rect(canvas, x1, y1, x2, y2, r=12, **kwargs):
 # ======================================================================
 class RoundedButton(tk.Canvas):
     def __init__(self, parent, text="", command=None, bg=None, fg="#ffffff",
-                 width=None, height=40, radius=10, font=None, icon="",
+                 width=None, height=40, radius=8, font=None, icon="",
                  state="normal", padx=18, parent_bg=None, outline=None,
                  hover_bg=None):
         try:
@@ -479,7 +592,7 @@ class RoundedButton(tk.Canvas):
 # Rounded Card (custom drawn, hosts tk children)
 # ======================================================================
 class RoundedCard(tk.Canvas):
-    def __init__(self, parent, bg, parent_bg, radius=16, border=None, shadow=True):
+    def __init__(self, parent, bg, parent_bg, radius=8, border=None, shadow=True):
         super().__init__(parent, bg=parent_bg, bd=0, highlightthickness=0)
         self._bg = bg
         self._radius = s(radius)
@@ -741,6 +854,13 @@ class MeshViewer(tk.Frame):
         self._want_hq = True
         self._empty = True
 
+        # GPU renderer state (moderngl). Falls back to PIL if unavailable.
+        self._gpu = None
+        self._gpu_ok = False
+        self._gpu_size = None
+        self._gpu_vao = None
+        self._gpu_vbo = None
+
         light = np.array([-0.35, -0.55, 0.76], dtype=np.float32)
         self.light = light / np.linalg.norm(light)
         if self.is_light:
@@ -758,6 +878,22 @@ class MeshViewer(tk.Frame):
         c.bind("<ButtonRelease-3>", self._on_rrelease)
         c.bind("<MouseWheel>", self._on_wheel)
         c.bind("<Double-Button-1>", lambda e: self.reset())
+        self.bind("<Destroy>", self._on_destroy)
+
+        self._try_init_gpu()
+
+    def _on_destroy(self, event):
+        if event.widget is not self:
+            return
+        self._cancel_progressive()
+        try:
+            self._gpu_release_mesh()
+            if self._gpu:
+                self._gpu["ctx"].release()
+        except Exception:
+            pass
+        self._gpu = None
+        self._gpu_ok = False
 
     # ---------------- public API ----------------
     def load_vectors(self, vectors):
@@ -774,16 +910,19 @@ class MeshViewer(tk.Frame):
         self.radius = float(r) if r > 1e-6 else 1.0
         self.tris = centered
 
-        # Dense meshes must be simplified by merging vertices into a spatial
-        # grid. Picking a random/even subset of triangles leaves holes and
-        # renders as sparse noise, which is what large STL files looked like.
-        target_hq = 250000 if len(centered) > 1000000 else self.HQ_TRIS
-        self.hq = self._simplify(centered, target_hq)
-        self.drag = self._simplify(self.hq, self.DRAG_TRIS)
-        # Face normals are cached in model space; the light is rotated into
-        # model space each frame, so no per-frame cross products are needed.
-        self.drag_n = self._face_normals(self.drag)
-        self.hq_n = self._face_normals(self.hq)
+        # The GPU path renders the full mesh every frame, so no decimation is
+        # needed. The PIL fallback decimates with vertex clustering, which
+        # keeps dense models solid instead of turning them into speckle.
+        if self._gpu_ok and self._gpu_upload(centered):
+            self.hq = self.drag = None
+            self.hq_n = self.drag_n = None
+        else:
+            target_hq = (250000 if len(centered) > 1000000
+                         else self.HQ_TRIS)
+            self.hq = self._simplify(centered, target_hq)
+            self.drag = self._simplify(self.hq, self.DRAG_TRIS)
+            self.drag_n = self._face_normals(self.drag)
+            self.hq_n = self._face_normals(self.hq)
 
         self._empty = False
         self._reset_view()
@@ -792,6 +931,7 @@ class MeshViewer(tk.Frame):
     def clear(self):
         self.tris = self.drag = self.hq = None
         self.drag_n = self.hq_n = None
+        self._gpu_release_mesh()
         self._empty = True
         self._schedule_render(hq=True)
 
@@ -1018,6 +1158,193 @@ class MeshViewer(tk.Frame):
                 continue
         return ImageFont.load_default()
 
+    def _try_init_gpu(self):
+        if not MODERNGL_AVAILABLE:
+            return
+        try:
+            ctx = moderngl.create_standalone_context()
+            model = ctx.program(
+                vertex_shader="""
+                #version 330
+                in vec3 in_pos;
+                uniform mat4 u_mvp;
+                uniform mat4 u_rot;
+                out vec3 v_view;
+                void main() {
+                    v_view = (u_rot * vec4(in_pos, 1.0)).xyz;
+                    gl_Position = u_mvp * vec4(in_pos, 1.0);
+                }
+                """,
+                fragment_shader="""
+                #version 330
+                in vec3 v_view;
+                uniform vec3 u_light;
+                uniform vec3 u_accent;
+                uniform vec3 u_rim;
+                out vec4 f_color;
+                void main() {
+                    vec3 n = normalize(cross(dFdx(v_view), dFdy(v_view)));
+                    float diff = abs(dot(n, u_light));
+                    vec3 h = normalize(u_light + vec3(0.0, 0.0, 1.0));
+                    float spec = pow(abs(dot(n, h)), 26.0);
+                    float fres = pow(1.0 - abs(n.z), 2.0);
+                    vec3 col = u_accent * (0.28 + 0.72 * pow(diff, 0.9))
+                             + u_rim * (0.10 * fres)
+                             + vec3(0.42 * spec);
+                    f_color = vec4(clamp(col, 0.0, 1.0), 1.0);
+                }
+                """)
+            bg = ctx.program(
+                vertex_shader="""
+                #version 330
+                out vec2 v_uv;
+                void main() {
+                    vec2 p = vec2(float((gl_VertexID << 1) & 2),
+                                  float(gl_VertexID & 2));
+                    v_uv = p;
+                    gl_Position = vec4(p * 2.0 - 1.0, 1.0, 1.0);
+                }
+                """,
+                fragment_shader="""
+                #version 330
+                in vec2 v_uv;
+                uniform vec3 u_top;
+                uniform vec3 u_bottom;
+                out vec4 f_color;
+                void main() {
+                    f_color = vec4(mix(u_top, u_bottom, v_uv.y), 1.0);
+                }
+                """)
+            light = np.array([-0.35, 0.55, 0.76], dtype="f4")
+            light /= np.linalg.norm(light)
+            model["u_light"].write(light.tobytes())
+            model["u_accent"].write(
+                (self.accent / 255.0).astype("f4").tobytes())
+            model["u_rim"].write((self.rim / 255.0).astype("f4").tobytes())
+            bg["u_top"].write((self.bg_rgb / 255.0).astype("f4").tobytes())
+            bg["u_bottom"].write((self.bg_bottom / 255.0).astype("f4").tobytes())
+            self._gpu = {
+                "ctx": ctx, "prog": model, "bg": bg,
+                "bg_vao": ctx.vertex_array(bg, []),
+                "msaa": False, "size": None,
+            }
+            self._gpu_ok = True
+        except Exception:
+            self._gpu = None
+            self._gpu_ok = False
+
+    def _gpu_release_mesh(self):
+        g = self._gpu
+        if not g:
+            return
+        try:
+            if self._gpu_vao is not None:
+                self._gpu_vao.release()
+            if self._gpu_vbo is not None:
+                self._gpu_vbo.release()
+        except Exception:
+            pass
+        self._gpu_vao = None
+        self._gpu_vbo = None
+
+    def _gpu_upload(self, tris):
+        g = self._gpu
+        if not g:
+            return False
+        try:
+            self._gpu_release_mesh()
+            pos = np.ascontiguousarray(tris.reshape(-1, 3),
+                                       dtype=np.float32)
+            self._gpu_vbo = g["ctx"].buffer(pos.tobytes())
+            self._gpu_vao = g["ctx"].vertex_array(
+                g["prog"], [(self._gpu_vbo, "3f", "in_pos")])
+            return True
+        except Exception:
+            self._gpu_ok = False
+            return False
+
+    def _gpu_ensure_target(self, w, h):
+        g = self._gpu
+        ctx = g["ctx"]
+        if g["size"] == (w, h):
+            return
+        for key in ("msaa_color", "msaa_depth", "msaa_fbo",
+                    "resolve_tex", "resolve_fbo"):
+            obj = g.pop(key, None)
+            if obj is not None:
+                try:
+                    obj.release()
+                except Exception:
+                    pass
+        g["size"] = (w, h)
+        g["resolve_tex"] = ctx.texture((w, h), 3)
+        g["resolve_fbo"] = ctx.framebuffer([g["resolve_tex"]])
+        g["msaa"] = False
+        try:
+            color = ctx.renderbuffer((w, h), 3, samples=4)
+            depth = ctx.depth_renderbuffer((w, h), samples=4)
+            g["msaa_color"] = color
+            g["msaa_depth"] = depth
+            g["msaa_fbo"] = ctx.framebuffer([color], depth)
+            g["msaa"] = True
+        except Exception:
+            g["msaa"] = False
+
+    def _ensure_fallback_lod(self):
+        if self.hq is not None or self.tris is None:
+            return
+        self.hq = self._simplify(self.tris, min(len(self.tris), 180000))
+        self.drag = self._simplify(self.hq, self.DRAG_TRIS)
+        self.hq_n = self._face_normals(self.hq)
+        self.drag_n = self._face_normals(self.drag)
+
+    def _render_gpu(self, w, h):
+        g = self._gpu
+        if not g or self._gpu_vao is None:
+            return False
+        ctx = g["ctx"]
+        prog = g["prog"]
+        self._gpu_ensure_target(w, h)
+
+        R = self._rotation()
+        px_scale = (min(w, h) / (2.0 * self.radius)) * self.zoom * 0.92
+        sx, sy = 2.0 * px_scale / w, 2.0 * px_scale / h
+        M = np.zeros((4, 4), dtype="f4")
+        M[0, :3] = sx * R[0, :]
+        M[1, :3] = -sy * R[1, :]
+        M[2, :3] = -R[2, :] / (2.0 * self.radius)
+        M[0, 3] = 2.0 * self.pan[0] / w
+        M[1, 3] = -2.0 * self.pan[1] / h
+        M[3, 3] = 1.0
+        prog["u_mvp"].write(M.T.tobytes())
+        R4 = np.eye(4, dtype="f4")
+        R4[:3, :3] = R
+        prog["u_rot"].write(R4.T.tobytes())
+
+        try:
+            ctx.wireframe = False
+            target = g["msaa_fbo"] if g["msaa"] else g["resolve_fbo"]
+            target.use()
+            ctx.clear(0, 0, 0, 0, depth=1.0)
+            ctx.disable(moderngl.DEPTH_TEST)
+            g["bg_vao"].render(vertices=3)
+            ctx.enable(moderngl.DEPTH_TEST)
+            ctx.disable(moderngl.CULL_FACE)
+            self._gpu_vao.render()
+            if g["msaa"]:
+                ctx.copy_framebuffer(g["resolve_fbo"], g["msaa_fbo"])
+            data = g["resolve_fbo"].read(components=3, alignment=1)
+        finally:
+            try:
+                ctx.wireframe = False
+            except Exception:
+                pass
+
+        img = Image.frombytes("RGB", (w, h), data)
+        img = img.transpose(Image.FLIP_TOP_BOTTOM)
+        self._apply_image(img, 1, w, h)
+        return True
+
     def _cancel_progressive(self):
         if self._prog_job is not None:
             try:
@@ -1033,17 +1360,37 @@ class MeshViewer(tk.Frame):
         if w < 4 or h < 4:
             return
 
-        # Interaction frames render at 1x for speed. Idle frames supersample
-        # only when the mesh is light enough; dense meshes stay responsive.
+        self._cancel_progressive()
+
+        # GPU path: full mesh, MSAA, every frame. Fast enough for spin/drag.
+        # Wireframe uses the software renderer with a light mesh; drawing
+        # hundreds of thousands of edges is both slow and unreadable.
+        if (not self._empty and self.tris is not None and self._gpu_ok
+                and not self.wireframe):
+            try:
+                if self._render_gpu(w, h):
+                    return
+            except Exception:
+                self._gpu_ok = False
+                try:
+                    self._gpu_release_mesh()
+                except Exception:
+                    pass
+                self._ensure_fallback_lod()
+
+        # Software fallback. Interaction frames render at 1x for speed; idle
+        # frames supersample only when the mesh is light enough.
         if self._empty or self.tris is None:
             tris = normals = None
             S = self.SS
         else:
-            tris = self.hq if hq else self.drag
-            normals = self.hq_n if hq else self.drag_n
-            S = self.SS if (hq and len(tris) <= self.SS_MAX_TRIS) else 1
-
-        self._cancel_progressive()
+            self._ensure_fallback_lod()
+            if self.wireframe:
+                tris, normals, S = self.drag, self.drag_n, 1
+            else:
+                tris = self.hq if hq else self.drag
+                normals = self.hq_n if hq else self.drag_n
+                S = self.SS if (hq and len(tris) <= self.SS_MAX_TRIS) else 1
 
         # Dense idle meshes are drawn in chunks so the UI keeps responding
         # while a high-detail frame is refined.
@@ -1070,13 +1417,22 @@ class MeshViewer(tk.Frame):
                 final = img
         else:
             final = img
-        self._photo = ImageTk.PhotoImage(final)
-        if self._img_id is None:
-            self._img_id = self.canvas.create_image(0, 0, anchor="nw",
-                                                    image=self._photo)
-        else:
-            self.canvas.itemconfigure(self._img_id, image=self._photo)
-            self.canvas.coords(self._img_id, 0, 0)
+        reuse = (self._photo is not None
+                 and self._photo.width() == final.width
+                 and self._photo.height() == final.height)
+        if reuse:
+            try:
+                self._photo.paste(final)
+            except Exception:
+                reuse = False
+        if not reuse:
+            self._photo = ImageTk.PhotoImage(final)
+            if self._img_id is None:
+                self._img_id = self.canvas.create_image(
+                    0, 0, anchor="nw", image=self._photo)
+            else:
+                self.canvas.itemconfigure(self._img_id, image=self._photo)
+        self.canvas.coords(self._img_id, 0, 0)
 
     def _start_progressive(self, tris, normals, w, h, S):
         W, H = w * S, h * S
@@ -1231,8 +1587,8 @@ class MeshViewer(tk.Frame):
 # Custom Title Bar
 # ======================================================================
 class CustomTitleBar(tk.Frame):
-    def __init__(self, root, app, theme_getter):
-        super().__init__(root, bg=theme_getter("header"), height=s(56))
+    def __init__(self, root, app, theme_getter, parent=None):
+        super().__init__(parent or root, bg=theme_getter("header"), height=s(56))
         self.root = root
         self.app = app
         self.c = theme_getter
@@ -1489,10 +1845,25 @@ class PrinterApp:
         win_y = max(0, (sh - win_h) // 2 - s(10))
         self.root.geometry(f"{win_w}x{win_h}+{win_x}+{win_y}")
         self.root.minsize(min(s(980), win_w), min(s(640), win_h))
-        self.root.configure(bg=Design.LIGHT["bg"])
 
         self.dark_mode = False
         self.c = Design.LIGHT
+
+        # Rounded 8px window shell. The key-colour corners become transparent.
+        self._win_key = "#010203"
+        self.root.configure(bg=self._win_key)
+        if sys.platform == "win32":
+            try:
+                self.root.attributes("-transparentcolor", self._win_key)
+            except Exception:
+                pass
+        self.shell = tk.Canvas(self.root, bg=self._win_key,
+                               highlightthickness=0, bd=0)
+        self.shell.pack(fill="both", expand=True)
+        self.content = tk.Frame(self.shell, bg=self.c["bg"])
+        self._content_win = self.shell.create_window(
+            s(8), s(8), window=self.content, anchor="nw")
+        self.shell.bind("<Configure>", self._on_shell_configure)
 
         self.connection = BluetoothPrinterConnection()
         self.sender = GCodeSender(
@@ -1521,19 +1892,41 @@ class PrinterApp:
         self.is_connecting = False
         self._slicing = False
 
-        self.title_bar = CustomTitleBar(root, self, lambda k: self.c[k])
+        self.title_bar = CustomTitleBar(root, self, lambda k: self.c[k],
+                                        parent=self.content)
         self._build_ui()
         self._refresh_ports()
         self.root.after(100, self._poll_ui_queue)
         self.root.bind("<Control-o>", lambda e: self._browse_unified())
         self.root.bind("<F5>", lambda e: self._refresh_ports())
 
+    def _on_shell_configure(self, event):
+        self._redraw_shell(event.width, event.height)
+
+    def _redraw_shell(self, w=None, h=None):
+        w = w or self.shell.winfo_width()
+        h = h or self.shell.winfo_height()
+        if w < 4 or h < 4:
+            return
+        pad = s(8)
+        self.shell.delete("shellbg")
+        round_rect(self.shell, 0, 0, w - 1, h - 1, s(8),
+                   fill=self.c["bg"], outline=self.c["border"], width=1,
+                   tags="shellbg")
+        self.shell.tag_lower("shellbg")
+        self.shell.coords(self._content_win, pad, pad)
+        self.shell.itemconfigure(self._content_win,
+                                 width=max(1, w - pad * 2),
+                                 height=max(1, h - pad * 2))
+
     # ------------------------------------------------------------------
     # UI Construction
     # ------------------------------------------------------------------
     def _build_ui(self):
         Design.ACTIVE = self.c
-        self.root.configure(bg=self.c["bg"])
+        self.content.configure(bg=self.c["bg"])
+        self.shell.configure(bg=self._win_key)
+        self._redraw_shell()
 
         style = ttk.Style()
         style.theme_use("clam")
@@ -1579,15 +1972,15 @@ class PrinterApp:
         )
 
         # ---- Modern segmented tab bar ----
-        tk.Frame(self.root, bg=self.c["border"], height=1).pack(side="top", fill="x")
-        self.tab_bar = tk.Frame(self.root, bg=self.c["surface"], height=s(64))
+        tk.Frame(self.content, bg=self.c["border"], height=1).pack(side="top", fill="x")
+        self.tab_bar = tk.Frame(self.content, bg=self.c["surface"], height=s(64))
         self.tab_bar.pack(side="top", fill="x")
         self.tab_bar.pack_propagate(False)
 
         self.tab_strip = tk.Frame(self.tab_bar, bg=self.c["surface"])
         self.tab_strip.pack(side="left", padx=s(22), pady=s(11))
 
-        self.tab_container = tk.Frame(self.root, bg=self.c["bg"])
+        self.tab_container = tk.Frame(self.content, bg=self.c["bg"])
         self.tab_container.pack(side="top", fill="both", expand=True)
 
         self.tabs = []
@@ -1630,7 +2023,7 @@ class PrinterApp:
             dot_color=self.c["primary"], border=self.c["border"])
         self.tab_hint.pack(side="right", padx=s(24))
 
-        self.tab_divider = tk.Frame(self.root, bg=self.c["border"], height=1)
+        self.tab_divider = tk.Frame(self.content, bg=self.c["border"], height=1)
         self.tab_divider.pack(side="top", fill="x")
 
         self._switch_tab("home")
@@ -1657,7 +2050,7 @@ class PrinterApp:
         self._rebuild_ui()
 
     def _rebuild_ui(self):
-        for widget in self.root.winfo_children():
+        for widget in self.content.winfo_children():
             if isinstance(widget, CustomTitleBar):
                 continue
             widget.destroy()
@@ -1673,7 +2066,7 @@ class PrinterApp:
                            bg=self.c["surface"],
                            parent_bg=self.c["bg"],
                            border=self.c["border"],
-                           radius=16)
+                           radius=8)
         card.pack(fill="both", expand=True, padx=s(padx), pady=s(pady))
         return card.content
 
@@ -1724,12 +2117,12 @@ class PrinterApp:
         self.btn_refresh = RoundedButton(row2, text="Refresh Ports",
                                          command=self._refresh_ports,
                                          bg=self.c["card"], fg=self.c["text"],
-                                         icon="↻", height=42, radius=10)
+                                         icon="↻", height=42, radius=8)
         self.btn_refresh.pack(side="left", padx=(0, 12))
         self.btn_connect = RoundedButton(row2, text="Connect",
                                          command=self._toggle_connect,
                                          bg=self.c["primary"], fg="#ffffff",
-                                         icon="🔌", height=42, radius=10)
+                                         icon="🔌", height=42, radius=8)
         self.btn_connect.pack(side="left")
         self.spinner = Spinner(row2, color=self.c["success"], bg=self.c["surface"])
         self.spinner.pack(side="left", padx=14)
@@ -1783,12 +2176,12 @@ class PrinterApp:
         self.btn_browse = RoundedButton(btn_row, text="Browse File",
                                         command=self._browse_unified,
                                         bg=self.c["primary"], fg="#ffffff",
-                                        icon="📁", height=44, radius=10)
+                                        icon="📁", height=44, radius=8)
         self.btn_browse.pack(side="left", padx=(0, 12))
         self.btn_clear = RoundedButton(btn_row, text="Clear",
                                        command=self._clear_file,
                                        bg=self.c["card"], fg=self.c["text"],
-                                       icon="🗑️", height=44, radius=10,
+                                       icon="🗑️", height=44, radius=8,
                                        state="disabled")
         self.btn_clear.pack(side="left")
 
@@ -1825,7 +2218,7 @@ class PrinterApp:
         self.btn_slice = RoundedButton(slicer_row, text="Slice to G-code",
                                        command=self._start_slicing,
                                        bg=self.c["card"], fg=self.c["text"],
-                                       icon="✂", height=40, radius=10,
+                                       icon="✂", height=40, radius=8,
                                        state="disabled")
         self.btn_slice.pack(side="left")
 
@@ -1950,7 +2343,7 @@ class PrinterApp:
                            ("Reset view", self.viewer.reset)]:
             b = RoundedButton(self.controls_panel, text=label, command=cmd,
                               bg=self.c["card"], fg=self.c["text"],
-                              height=34, radius=9, parent_bg=self.c["surface"])
+                              height=34, radius=8, parent_bg=self.c["surface"])
             b.pack(fill="x", padx=14, pady=4)
 
         self._draw_empty_volume()
@@ -1983,19 +2376,19 @@ class PrinterApp:
         btn_row.pack(fill="x", pady=8)
         self.btn_start = RoundedButton(btn_row, text="Start Print", command=self._start_print,
                                        bg=self.c["success"], fg="#ffffff",
-                                       icon="▶️", height=44, radius=10)
+                                       icon="▶️", height=44, radius=8)
         self.btn_start.pack(side="left", padx=(0, 10))
         self.btn_stop = RoundedButton(btn_row, text="Stop", command=self._stop_print,
                                       bg=self.c["danger"], fg="#ffffff",
-                                      icon="⏹", height=44, radius=10, state="disabled")
+                                      icon="⏹", height=44, radius=8, state="disabled")
         self.btn_stop.pack(side="left", padx=(0, 10))
         self.btn_pause = RoundedButton(btn_row, text="Pause", command=self._pause_print,
                                        bg=self.c["warning"], fg="#ffffff",
-                                       icon="⏸", height=44, radius=10, state="disabled")
+                                       icon="⏸", height=44, radius=8, state="disabled")
         self.btn_pause.pack(side="left", padx=(0, 10))
         self.btn_resume = RoundedButton(btn_row, text="Resume", command=self._resume_print,
                                         bg=self.c["primary"], fg="#ffffff",
-                                        icon="▶", height=44, radius=10, state="disabled")
+                                        icon="▶", height=44, radius=8, state="disabled")
         self.btn_resume.pack(side="left")
 
         temp_row = tk.Frame(inner, bg=self.c["surface"])
@@ -2013,7 +2406,7 @@ class PrinterApp:
         self.btn_set_temp_print = RoundedButton(temp_row, text="Set",
                                                 command=self._set_temperature_print,
                                                 bg=self.c["card"], fg=self.c["text"],
-                                                height=38, radius=9)
+                                                height=38, radius=8)
         self.btn_set_temp_print.pack(side="left")
 
         prog_frame = tk.Frame(inner, bg=self.c["surface"])
@@ -2450,14 +2843,20 @@ class PrinterApp:
                 text=os.path.basename(self.stl_filename) if self.stl_filename else "Model")
 
         if hasattr(self, "viewer"):
-            if tri_count > self.viewer.HQ_TRIS:
+            gpu = getattr(self.viewer, "_gpu_ok", False)
+            if tri_count > self.viewer.HQ_TRIS and not gpu:
                 self.lbl_model_status.configure(text="OPTIMIZING...",
                                                 fg=self.c["warning"])
                 self.lbl_model_warn.configure(
                     text="Simplifying dense mesh for a smooth, solid preview...")
                 self.root.update_idletasks()
             self.viewer.load_vectors(vectors)
-            if tri_count > 1000000:
+            if getattr(self.viewer, "_gpu_ok", False):
+                self.lbl_model_status.configure(text="CHECKED",
+                                                fg=self.c["success"])
+                self.lbl_model_warn.configure(
+                    text="Full detail · GPU accelerated preview.")
+            elif tri_count > 1000000:
                 self.lbl_model_status.configure(text="HIGH DETAIL",
                                                 fg=self.c["warning"])
                 self.lbl_model_warn.configure(

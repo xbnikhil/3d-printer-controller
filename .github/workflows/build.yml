@@ -30,7 +30,7 @@ jobs:
       - name: Build EXE with PyInstaller
         working-directory: EXE_Software
         run: |
-          pyinstaller --onefile --windowed --name "3DPrinterController" main.py
+          pyinstaller --onefile --windowed --name "3DPrinterController" --collect-all moderngl --collect-all glcontext main.py
 
       - name: Upload EXE as build artifact
         uses: actions/upload-artifact@v4
@@ -47,8 +47,8 @@ jobs:
             Automatic Windows EXE build from commit ${{ github.sha }}.
             Download `3DPrinterController.exe` below and run it - no Python install required.
 
-            New in this build: bright light UI, crisp high-DPI rendering, minimal
-            Windows-style window controls, 8px rounded tabs, a full-detail 3D
-            viewer with progressive refinement for dense meshes, and STL / OBJ /
-            3MF upload support.
+            New in this build: GPU-accelerated full-detail 3D preview (4x MSAA),
+            8px rounded window shell and tabs, minimal window controls, robust
+            multi-part 3MF loading, and a software fallback for machines without
+            OpenGL.
           files: EXE_Software/dist/3DPrinterController.exe
