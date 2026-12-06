@@ -12,9 +12,11 @@ Every push to `main` automatically builds a fresh EXE via GitHub Actions and pub
 
 ## Features
 
-- **Modern dark UI** with a rounded segmented tab bar (Home / Upload / Preview / Print)
+- **Bright light UI** with a rounded segmented tab bar (Home / Upload / Preview / Print)
+- **Crisp high-DPI rendering** — native pixels and scaled layout on 125% / 150% displays
 - **Smooth built-in 3D viewer** — solid shaded rendering with orbit, zoom, pan, spin, wireframe and reset
-- **Upload & slice** STL models with the built-in G-code slicer
+- **Dense STL support** — vertex-clustering simplification keeps million-triangle models solid and smooth
+- **Upload & slice** STL, OBJ and 3MF models with the built-in G-code slicer
 - **Bluetooth SPP printing** with live console, progress, pause / resume / stop
 - **Standalone EXE** — download and run, no Python install required
 
@@ -78,7 +80,7 @@ Project 3D/
 1. Install Python dependencies: `pip install -r EXE_Software/requirements.txt`
 2. Run: `python EXE_Software/main.py`
 3. Select the Bluetooth COM port and click Connect
-4. Upload a `.gcode` file and start printing
+4. Upload an STL / OBJ / 3MF model (or a `.gcode` file), preview it, then slice and print
 
 ### 4. Build Standalone EXE
 ```bash

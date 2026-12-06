@@ -11,6 +11,25 @@ import threading
 import sys
 import os
 import math
+import ctypes
+import zipfile
+import xml.etree.ElementTree as ET
+
+
+def _enable_hidpi():
+    """Render at native pixels on Windows instead of a blurry bitmap upscale."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+_enable_hidpi()
 
 # Add local folder to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -30,9 +49,193 @@ except ImportError:
 
 
 # ======================================================================
-# Design System — Modern Premium Dark Theme
+# Mesh file loading — STL, OBJ and 3MF
+# ======================================================================
+_3MF_NS = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+_3MF_UNIT_MM = {
+    "micron": 0.001,
+    "millimeter": 1.0,
+    "centimeter": 10.0,
+    "inch": 25.4,
+    "foot": 304.8,
+    "meter": 1000.0,
+}
+
+
+class MeshVectors:
+    """Small holder so the viewer/slicer work with STL, OBJ and 3MF alike."""
+
+    def __init__(self, vectors):
+        self.vectors = np.asarray(vectors, dtype=np.float32)
+
+
+def _obj_vectors(path):
+    verts = []
+    tris = []
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if line.startswith("v "):
+                p = line.split()
+                if len(p) >= 4:
+                    verts.append((float(p[1]), float(p[2]), float(p[3])))
+            elif line.startswith("f "):
+                idx = []
+                for token in line.split()[1:]:
+                    i = int(token.split("/")[0])
+                    idx.append(i - 1 if i > 0 else len(verts) + i)
+                for k in range(1, len(idx) - 1):
+                    tris.append((idx[0], idx[k], idx[k + 1]))
+    if not verts or not tris:
+        raise ValueError("OBJ file contains no triangles")
+    v = np.asarray(verts, dtype=np.float32)
+    t = np.asarray(tris, dtype=np.int64)
+    return v[t.reshape(-1)].reshape(-1, 3, 3)
+
+
+def _3mf_transform(text):
+    if not text:
+        return np.eye(4, dtype=np.float64)
+    vals = [float(x) for x in text.replace(",", " ").split()]
+    if len(vals) != 12:
+        return np.eye(4, dtype=np.float64)
+    # 3MF stores a 4x3 affine matrix in row-major order.
+    return np.array([
+        [vals[0], vals[1], vals[2], 0.0],
+        [vals[3], vals[4], vals[5], 0.0],
+        [vals[6], vals[7], vals[8], 0.0],
+        [vals[9], vals[10], vals[11], 1.0],
+    ], dtype=np.float64)
+
+
+def _3mf_vectors(path):
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+        model_name = None
+        if "_rels/.rels" in names:
+            try:
+                rels = ET.fromstring(z.read("_rels/.rels"))
+                for rel in rels:
+                    if (rel.get("Type", "").endswith("/3dmodel")
+                            and rel.get("Target", "").lstrip("/") in names):
+                        model_name = rel.get("Target", "").lstrip("/")
+                        break
+            except Exception:
+                pass
+        if model_name is None:
+            models = [n for n in names if n.lower().endswith(".model")]
+            if not models:
+                raise ValueError("3MF archive has no 3D model part")
+            model_name = models[0]
+        root = ET.fromstring(z.read(model_name))
+
+    ns = _3MF_NS if root.tag.startswith("{") else ""
+    scale = _3MF_UNIT_MM.get(root.get("unit", "millimeter").lower(), 1.0)
+    objects = {}
+    for obj in root.iter(ns + "object"):
+        oid = obj.get("id")
+        mesh_el = obj.find(ns + "mesh")
+        if mesh_el is not None:
+            v_el = mesh_el.find(ns + "vertices")
+            t_el = mesh_el.find(ns + "triangles")
+            verts = []
+            if v_el is not None:
+                for v in v_el:
+                    verts.append((float(v.get("x")), float(v.get("y")),
+                                  float(v.get("z"))))
+            tris = []
+            if t_el is not None:
+                for t in t_el:
+                    tris.append((int(t.get("v1")), int(t.get("v2")),
+                                 int(t.get("v3"))))
+            objects[oid] = ("mesh", np.asarray(verts, dtype=np.float64),
+                            np.asarray(tris, dtype=np.int64))
+        else:
+            comps = []
+            comp_el = obj.find(ns + "components")
+            if comp_el is not None:
+                for c in comp_el:
+                    comps.append((c.get("objectid"), c.get("transform")))
+            objects[oid] = ("components", comps)
+
+    items = []
+    build = root.find(ns + "build")
+    if build is not None:
+        for item in build:
+            items.append((item.get("objectid"), item.get("transform")))
+    if not items:
+        items = [(oid, None) for oid, o in objects.items() if o[0] == "mesh"]
+
+    chunks = []
+
+    def add_object(oid, matrix, depth=0):
+        if depth > 24 or oid not in objects:
+            return
+        kind = objects[oid]
+        if kind[0] == "mesh":
+            verts, tris = kind[1], kind[2]
+            if len(verts) == 0 or len(tris) == 0:
+                return
+            v4 = np.hstack([verts, np.ones((len(verts), 1))])
+            world = (v4 @ matrix)[:, :3] * scale
+            chunks.append(world[tris.reshape(-1)].reshape(-1, 3, 3))
+        else:
+            for child, transform in kind[1]:
+                add_object(child, _3mf_transform(transform) @ matrix, depth + 1)
+
+    for oid, transform in items:
+        add_object(oid, _3mf_transform(transform))
+
+    if not chunks:
+        raise ValueError("3MF file contains no triangles")
+    return np.concatenate(chunks, axis=0).astype(np.float32)
+
+
+def load_mesh_vectors(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".stl":
+        if not STL_AVAILABLE:
+            raise RuntimeError("numpy-stl is not installed")
+        return np.asarray(mesh.Mesh.from_file(path).vectors, dtype=np.float32)
+    if ext == ".3mf":
+        return _3mf_vectors(path)
+    if ext == ".obj":
+        return _obj_vectors(path)
+    raise ValueError(f"Unsupported mesh format: {ext}")
+
+
+# ======================================================================
+# Design System — Light "Coastal" Theme (default) + dark fallback
 # ======================================================================
 class Design:
+    # Light palette inspired by sky / sea / grass: white cards on soft blue,
+    # a bright sky-blue primary and a sea-green accent.
+    LIGHT = {
+        "bg": "#eef5fb",
+        "surface": "#ffffff",
+        "card": "#f4f9fd",
+        "card_hover": "#e3eef8",
+        "primary": "#1d8cf8",
+        "primary_hover": "#0b74d1",
+        "primary_light": "#d9ecff",
+        "text": "#0d2433",
+        "text_soft": "#3f6076",
+        "text_muted": "#7d97aa",
+        "border": "#dbe9f4",
+        "border_light": "#c6dbea",
+        "success": "#1fa971",
+        "danger": "#e5484d",
+        "warning": "#d98a05",
+        "console_bg": "#f3f9fd",
+        "console_fg": "#176b5a",
+        "header": "#ffffff",
+        "header_text": "#0d2433",
+        "shadow": "#d5e4ef",
+        "disabled_bg": "#e6eff6",
+        "disabled_fg": "#8ba3b4",
+        "viewer_top": "#ffffff",
+        "viewer_bottom": "#dceffb",
+    }
+
     DARK = {
         "bg": "#0a0f1c",
         "surface": "#111a2e",
@@ -54,30 +257,16 @@ class Design:
         "header": "#0a0f1c",
         "header_text": "#f1f5f9",
         "shadow": "#050912",
+        "disabled_bg": "#24304a",
+        "disabled_fg": "#6b7d99",
+        "viewer_top": "#111a2e",
+        "viewer_bottom": "#0a101d",
     }
 
-    LIGHT = {
-        "bg": "#f1f5f9",
-        "surface": "#ffffff",
-        "card": "#f8fafc",
-        "card_hover": "#e2e8f0",
-        "primary": "#2563eb",
-        "primary_hover": "#1d4ed8",
-        "primary_light": "#dbeafe",
-        "text": "#0f172a",
-        "text_soft": "#475569",
-        "text_muted": "#94a3b8",
-        "border": "#e2e8f0",
-        "border_light": "#cbd5e1",
-        "success": "#16a34a",
-        "danger": "#dc2626",
-        "warning": "#d97706",
-        "console_bg": "#0f172a",
-        "console_fg": "#4ade80",
-        "header": "#ffffff",
-        "header_text": "#0f172a",
-        "shadow": "#cbd5e1",
-    }
+    # Set by the app while building the UI so custom widgets follow the theme.
+    ACTIVE = None
+    # Pixel scale for high-DPI displays (1.0 at 96 DPI).
+    SCALE = 1.0
 
     FONT_TITLE = ("Segoe UI", 18, "bold")
     FONT_H = ("Segoe UI", 14, "bold")
@@ -87,6 +276,23 @@ class Design:
     FONT_MONO = ("Consolas", 9)
     FONT_NAV = ("Segoe UI", 10, "bold")
     FONT_ICON = ("Segoe UI Symbol", 13)
+
+    @staticmethod
+    def palette():
+        return Design.ACTIVE or Design.LIGHT
+
+    @staticmethod
+    def is_light(hex_color):
+        h = hex_color.lstrip("#")
+        r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+        return (0.299 * r + 0.587 * g + 0.114 * b) > 140
+
+    @staticmethod
+    def mix(c1, c2, t):
+        a = hex_to_rgb(c1)
+        b = hex_to_rgb(c2)
+        return "#{:02x}{:02x}{:02x}".format(
+            *[int(round(a[i] * (1 - t) + b[i] * t)) for i in range(3)])
 
     @staticmethod
     def lighten(hex_color, amount):
@@ -108,6 +314,11 @@ class Design:
 def hex_to_rgb(hex_color):
     h = hex_color.lstrip("#")
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def s(value):
+    """Scale a 96-DPI design pixel value to the current display DPI."""
+    return int(round(value * Design.SCALE))
 
 
 def rounded_points(x1, y1, x2, y2, r=12):
@@ -145,21 +356,22 @@ class RoundedButton(tk.Canvas):
         try:
             pbg = parent.cget("bg")
         except Exception:
-            pbg = parent_bg or Design.DARK["bg"]
+            pbg = parent_bg or Design.palette()["bg"]
         super().__init__(parent, bg=pbg, bd=0, highlightthickness=0)
-        self._bg = bg or Design.DARK["primary"]
+        self._bg = bg or Design.palette()["primary"]
         self._fg = fg
         self._outline = outline
         self._hover_bg = hover_bg
         self._icon = icon
         self._font = font or Design.FONT_BUTTON
-        self._radius = radius
+        self._radius = s(radius)
         self._command = command
         self._disabled = (state == "disabled")
         self._hover = False
         self._active = False
-        self._padx = padx
-        self._btn_height = height
+        self._padx = s(padx)
+        self._btn_height = s(height)
+        height = self._btn_height
 
         display = text
         if icon and not display.startswith(icon):
@@ -167,9 +379,13 @@ class RoundedButton(tk.Canvas):
         self._display = display
 
         f = tkfont.Font(font=self._font)
-        measured = f.measure(display) + padx * 2 + 10
-        self._btn_width = width if width else int(measured)
+        measured = f.measure(display) + self._padx * 2 + s(10)
+        self._btn_width = s(width) if width else int(measured)
         self.configure(width=self._btn_width, height=self._btn_height)
+        try:
+            tk.Canvas.configure(self, cursor="hand2")
+        except Exception:
+            pass
 
         self.bind("<Enter>", self._enter)
         self.bind("<Leave>", self._leave)
@@ -184,14 +400,25 @@ class RoundedButton(tk.Canvas):
         if w < 2 or h < 2:
             return
         if self._disabled:
-            bg, fg = "#24304a", "#6b7d99"
+            pal = Design.palette()
+            bg, fg = pal["disabled_bg"], pal["disabled_fg"]
         elif self._hover:
-            bg = self._hover_bg or Design.lighten(self._bg, 26)
+            if self._hover_bg:
+                bg = self._hover_bg
+            elif Design.is_light(self._bg):
+                bg = Design.darken(self._bg, 14)
+            else:
+                bg = Design.lighten(self._bg, 22)
             fg = self._fg
         else:
             bg, fg = self._bg, self._fg
         r = min(self._radius, h // 2)
-        outline = self._outline or bg
+        if self._outline:
+            outline = self._outline
+        elif Design.is_light(bg) and not self._disabled:
+            outline = Design.darken(bg, 14)
+        else:
+            outline = bg
         round_rect(self, 1, 1, w - 1, h - 1, r, fill=bg,
                    outline=outline, width=1)
         self.create_text(w / 2, h / 2, text=self._display,
@@ -255,21 +482,25 @@ class RoundedCard(tk.Canvas):
     def __init__(self, parent, bg, parent_bg, radius=16, border=None, shadow=True):
         super().__init__(parent, bg=parent_bg, bd=0, highlightthickness=0)
         self._bg = bg
-        self._radius = radius
+        self._radius = s(radius)
+        self._pad = s(10)
         self._border = border or Design.lighten(bg, 12)
         self._shadow = Design.darken(parent_bg, 6) if shadow else parent_bg
         self.content = tk.Frame(self, bg=bg)
-        self._win = self.create_window(10, 10, window=self.content, anchor="nw")
+        self._win = self.create_window(self._pad, self._pad,
+                                       window=self.content, anchor="nw")
         self.bind("<Configure>", self._resize)
 
     def _resize(self, event):
         w, h = event.width, event.height
-        self.itemconfigure(self._win, width=max(1, w - 20), height=max(1, h - 20))
+        pad = self._pad
+        self.itemconfigure(self._win, width=max(1, w - pad * 2),
+                           height=max(1, h - pad * 2))
         self.delete("decor")
         if self._shadow != self.cget("bg"):
-            round_rect(self, 4, 5, w - 2, h - 2, self._radius,
+            round_rect(self, s(4), s(5), w - s(2), h - s(2), self._radius,
                        fill=self._shadow, outline=self._shadow, tags="decor")
-        round_rect(self, 2, 2, w - 4, h - 4, self._radius,
+        round_rect(self, s(2), s(2), w - s(4), h - s(4), self._radius,
                    fill=self._bg, outline=self._border, width=1, tags="decor")
         self.tag_lower("decor")
 
@@ -279,6 +510,7 @@ class RoundedCard(tk.Canvas):
 # ======================================================================
 class Spinner(tk.Canvas):
     def __init__(self, parent, size=20, color="#3b82f6", bg="#111a2e"):
+        size = s(size)
         super().__init__(parent, width=size, height=size,
                          highlightthickness=0, bd=0, bg=bg)
         self.size = size
@@ -319,15 +551,22 @@ class Spinner(tk.Canvas):
 # Window control button (custom drawn pill)
 # ======================================================================
 class WindowButton(tk.Canvas):
-    def __init__(self, parent, glyph, color, command, bg, hover, width=38, height=30):
-        super().__init__(parent, width=width, height=height,
+    def __init__(self, parent, glyph, color, command, bg, hover,
+                 width=48, height=36, font_size=16, radius=9):
+        super().__init__(parent, width=s(width), height=s(height),
                          bg=bg, bd=0, highlightthickness=0)
         self._glyph = glyph
         self._color = color
         self._bg = bg
         self._hover_bg = hover
         self._command = command
+        self._font_size = font_size
+        self._radius = s(radius)
         self._over = False
+        try:
+            tk.Canvas.configure(self, cursor="hand2")
+        except Exception:
+            pass
         self.bind("<Enter>", self._enter)
         self.bind("<Leave>", self._leave)
         self.bind("<Button-1>", lambda e: self._command())
@@ -340,9 +579,15 @@ class WindowButton(tk.Canvas):
         if w < 2:
             return
         bg = self._hover_bg if self._over else self._bg
-        round_rect(self, 1, 1, w - 1, h - 1, 8, fill=bg, outline=bg)
-        self.create_text(w / 2, h / 2, text=self._glyph,
-                         font=("Segoe UI", 12, "bold"), fill=self._color)
+        round_rect(self, 1, 1, w - 1, h - 1, self._radius,
+                   fill=bg, outline=bg)
+        self.create_text(w / 2, h / 2 - 1, text=self._glyph,
+                         font=("Segoe UI", self._font_size, "bold"),
+                         fill=self._color)
+
+    def set_glyph(self, glyph):
+        self._glyph = glyph
+        self._draw()
 
     def _enter(self, e):
         self._over = True
@@ -355,7 +600,9 @@ class WindowButton(tk.Canvas):
     def configure(self, **kwargs):
         if "bg" in kwargs:
             self._bg = kwargs.pop("bg")
-            self._hover_bg = Design.lighten(self._bg, 14)
+            self._hover_bg = (
+                Design.darken(self._bg, 14) if Design.is_light(self._bg)
+                else Design.lighten(self._bg, 14))
         if "fg" in kwargs:
             self._color = kwargs.pop("fg")
         tk.Canvas.configure(self, **kwargs)
@@ -377,13 +624,23 @@ class MeshViewer(tk.Frame):
     """
 
     DRAG_TRIS = 5000
-    HQ_TRIS = 40000
+    HQ_TRIS = 45000
     SS = 2  # supersampling factor
+    SS_MAX_TRIS = 22000  # above this, render at 1x to stay responsive
 
-    def __init__(self, parent, bg="#111a2e", accent=(96, 165, 250)):
+    def __init__(self, parent, bg="#ffffff", accent=(44, 160, 122),
+                 bg_bottom=None):
         super().__init__(parent, bg=bg)
         self.bg_hex = bg
         self.bg_rgb = np.array(hex_to_rgb(bg), dtype=np.float32)
+        self.bg_bottom = np.array(
+            hex_to_rgb(bg_bottom) if bg_bottom else hex_to_rgb(bg),
+            dtype=np.float32)
+        self.is_light = Design.is_light(bg)
+        if bg_bottom is None and not self.is_light:
+            self.bg_bottom = self.bg_rgb * 0.55
+        elif bg_bottom is None:
+            self.bg_bottom = self.bg_rgb * 0.9
         self.accent = np.array(accent, dtype=np.float32)
         self.canvas = tk.Canvas(self, bg=bg, highlightthickness=0, bd=0)
         self.canvas.pack(fill="both", expand=True)
@@ -418,7 +675,10 @@ class MeshViewer(tk.Frame):
 
         light = np.array([-0.35, -0.55, 0.76], dtype=np.float32)
         self.light = light / np.linalg.norm(light)
-        self.rim = np.array([150, 200, 255], dtype=np.float32)
+        if self.is_light:
+            self.rim = np.clip(self.accent + 95, 0, 255).astype(np.float32)
+        else:
+            self.rim = np.array([150, 200, 255], dtype=np.float32)
 
         c = self.canvas
         c.bind("<Configure>", self._on_configure)
@@ -438,17 +698,19 @@ class MeshViewer(tk.Frame):
             self.clear()
             return
         pts = arr.reshape(-1, 3)
-        self.center = pts.mean(axis=0)
+        # Bounding-box centre frames every model evenly, even when triangle
+        # density is uneven (a flat relief with a dense front face).
+        self.center = (pts.min(axis=0) + pts.max(axis=0)) * 0.5
         centered = arr - self.center
         r = np.sqrt((centered.reshape(-1, 3) ** 2).sum(axis=1)).max()
         self.radius = float(r) if r > 1e-6 else 1.0
         self.tris = centered
 
-        n = len(centered)
-        idx_d = self._even_indices(n, min(n, self.DRAG_TRIS))
-        idx_h = self._even_indices(n, min(n, self.HQ_TRIS))
-        self.drag = centered[idx_d]
-        self.hq = centered[idx_h]
+        # Dense meshes must be simplified by merging vertices into a spatial
+        # grid. Picking a random/even subset of triangles leaves holes and
+        # renders as sparse noise, which is what large STL files looked like.
+        self.hq = self._simplify(centered, self.HQ_TRIS)
+        self.drag = self._simplify(self.hq, self.DRAG_TRIS)
         # Face normals are cached in model space; the light is rotated into
         # model space each frame, so no per-frame cross products are needed.
         self.drag_n = self._face_normals(self.drag)
@@ -511,6 +773,70 @@ class MeshViewer(tk.Frame):
         lengths = np.sqrt((n ** 2).sum(axis=1))
         lengths[lengths < 1e-12] = 1e-12
         return (n / lengths[:, None]).astype(np.float32)
+
+    @staticmethod
+    def _simplify(tris, target):
+        """Vertex-clustering decimation that keeps the surface closed.
+
+        Vertices snap to a spatial grid, degenerate and duplicate faces are
+        dropped, and each surviving face uses the average position of its
+        original vertices. Unlike random triangle sampling this keeps large
+        models solid instead of turning them into sparse speckle.
+        """
+        n = len(tris)
+        if n <= target:
+            return np.ascontiguousarray(tris, dtype=np.float32)
+
+        pts = np.ascontiguousarray(tris.reshape(-1, 3), dtype=np.float32)
+        lo = pts.min(axis=0)
+        hi = pts.max(axis=0)
+        ext = np.maximum(hi - lo, 1e-6)
+        R = max(2, int(round(math.sqrt(max(target, 2) / 3.0))))
+
+        uniq = inv = tv = None
+        for _ in range(5):
+            cell = ext / float(R)
+            q = np.floor((pts - lo) / cell).astype(np.int32)
+            np.clip(q, 0, R - 1, out=q)
+            key = ((q[:, 0] * R + q[:, 1]) * R + q[:, 2]).astype(np.int32)
+            uniq, inv = np.unique(key, return_inverse=True)
+            inv = inv.astype(np.int32, copy=False)
+            corner = inv.reshape(-1, 3)
+            good = ((corner[:, 0] != corner[:, 1]) &
+                    (corner[:, 1] != corner[:, 2]) &
+                    (corner[:, 0] != corner[:, 2]))
+            if not good.any():
+                R *= 2
+                continue
+            tv = corner[good]
+            c = len(uniq)
+            s = np.sort(tv, axis=1).astype(np.int64)
+            if c < 2_000_000:
+                keys = s[:, 0] + s[:, 1] * c + s[:, 2] * c * c
+                ukeys = np.unique(keys)
+                a = ukeys // (c * c)
+                b = (ukeys // c) % c
+                d = ukeys % c
+                tv = np.stack([a, b, d], axis=1)
+            else:
+                tv = np.unique(s, axis=0)
+            count = len(tv)
+            if 0.8 * target <= count <= 1.25 * target:
+                break
+            factor = math.sqrt(target / max(count, 1))
+            factor = max(0.65, min(1.45, factor))
+            R = max(2, int(round(R * factor)))
+
+        if tv is None or len(tv) == 0:
+            return np.ascontiguousarray(tris[:target], dtype=np.float32)
+
+        cnt = np.bincount(inv, minlength=len(uniq)).astype(np.float32)
+        reps = np.empty((len(uniq), 3), dtype=np.float64)
+        for axis in range(3):
+            reps[:, axis] = np.bincount(inv, weights=pts[:, axis],
+                                        minlength=len(uniq))
+        reps /= np.maximum(cnt, 1.0)[:, None]
+        return reps[tv].astype(np.float32)
 
     def _reset_view(self):
         self.yaw = -38.0
@@ -605,7 +931,7 @@ class MeshViewer(tk.Frame):
         if self._bg_cache_key == key and self._bg_cache is not None:
             return self._bg_cache
         top = self.bg_rgb
-        bottom = top * 0.55
+        bottom = self.bg_bottom
         t = np.linspace(0, 1, h, dtype=np.float32)[:, None, None]
         grad = (top[None, None, :] * (1 - t) + bottom[None, None, :] * t)
         arr = np.repeat(grad, w, axis=1).astype(np.uint8)
@@ -627,18 +953,22 @@ class MeshViewer(tk.Frame):
         if w < 4 or h < 4:
             return
 
-        # Interaction frames render at 1x for speed; idle frames use
-        # supersampling for crisp, anti-aliased edges.
-        S = self.SS if hq else 1
+        # Interaction frames render at 1x for speed. Idle frames supersample
+        # only when the mesh is light enough; dense meshes stay responsive.
+        if self._empty or self.tris is None:
+            tris = normals = None
+            S = self.SS
+        else:
+            tris = self.hq if hq else self.drag
+            normals = self.hq_n if hq else self.drag_n
+            S = self.SS if (hq and len(tris) <= self.SS_MAX_TRIS) else 1
         W, H = w * S, h * S
         img = self._background(W, H).copy()
         draw = ImageDraw.Draw(img)
 
-        if self._empty or self.tris is None:
+        if tris is None:
             self._draw_empty(draw, W, H, S)
         else:
-            tris = self.hq if hq else self.drag
-            normals = self.hq_n if hq else self.drag_n
             self._draw_mesh(draw, tris, normals, W, H, S)
 
         if S > 1:
@@ -666,21 +996,29 @@ class MeshViewer(tk.Frame):
         for i, p in enumerate(corners):
             q = R @ np.array(p, dtype=np.float32)
             proj[i] = (cx + q[0] * size, cy - q[1] * size)
-        edge_color = tuple(int(c) for c in (self.bg_rgb * 1.9).clip(0, 255))
+        if self.is_light:
+            edge_rgb = (self.bg_rgb - 115).clip(0, 255)
+            text_rgb = (self.bg_rgb - 150).clip(0, 255)
+            hint_rgb = (self.bg_rgb - 115).clip(0, 255)
+        else:
+            edge_rgb = (self.bg_rgb * 1.9).clip(0, 255)
+            text_rgb = (self.bg_rgb * 2.1).clip(0, 255)
+            hint_rgb = (self.bg_rgb * 1.5).clip(0, 255)
+        edge_color = tuple(int(c) for c in edge_rgb)
         for i in range(8):
             for j in range(i + 1, 8):
                 if sum(a != b for a, b in zip(corners[i], corners[j])) == 1:
                     draw.line([proj[i], proj[j]], fill=edge_color, width=2 * S)
-        font = self._font(int(15 * S))
+        font = self._font(max(10, int(15 * S * Design.SCALE)))
         text = "Print Volume"
         tw = draw.textlength(text, font=font)
         draw.text((cx - tw / 2, cy + size * 1.5), text,
-                  font=font, fill=tuple(int(c) for c in (self.bg_rgb * 2.1).clip(0, 255)))
-        font2 = self._font(int(10 * S))
+                  font=font, fill=tuple(int(c) for c in text_rgb))
+        font2 = self._font(max(9, int(10 * S * Design.SCALE)))
         hint = "Drag to orbit  ·  Scroll to zoom  ·  Right-drag to pan"
         hw = draw.textlength(hint, font=font2)
         draw.text((cx - hw / 2, H - 40 * S), hint,
-                  font=font2, fill=tuple(int(c) for c in (self.bg_rgb * 1.5).clip(0, 255)))
+                  font=font2, fill=tuple(int(c) for c in hint_rgb))
 
     def _draw_mesh(self, draw, tris, normals, W, H, S):
         if tris is None or len(tris) == 0:
@@ -696,11 +1034,11 @@ class MeshViewer(tk.Frame):
             diffuse = np.abs(V[:, :, 2])
 
         # Soft key light + ambient + subtle fresnel rim for depth.
-        intensity = 0.24 + 0.76 * np.power(np.clip(diffuse, 0.0, 1.0), 0.85)
+        intensity = 0.32 + 0.68 * np.power(np.clip(diffuse, 0.0, 1.0), 0.9)
         if normals is not None:
             view_z = np.abs(normals @ R[2].astype(np.float32))
             fresnel = (1.0 - view_z) ** 2
-            rim_amt = (0.16 * fresnel)[:, None]
+            rim_amt = (0.12 * fresnel)[:, None]
         else:
             rim_amt = 0.0
 
@@ -713,7 +1051,8 @@ class MeshViewer(tk.Frame):
 
         base = np.clip(self.accent[None, :] * intensity[:, None] +
                        self.rim[None, :] * rim_amt, 0, 255).astype(np.int32)
-        colors = [tuple(int(v) for v in c) for c in base]
+        # PIL reads an integer fill as 0xBBGGRR, so pack blue first.
+        colors = (base[:, 2] << 16) | (base[:, 1] << 8) | base[:, 0]
 
         # Project all vertices at once; the Python loop only rasterizes.
         px = cx + V[:, :, 0] * scale
@@ -728,13 +1067,13 @@ class MeshViewer(tk.Frame):
                           fill=line_color, width=width)
         else:
             for i in order:
-                pts = ((px[i, 0], py[i, 0]),
-                       (px[i, 1], py[i, 1]),
-                       (px[i, 2], py[i, 2]))
-                c = colors[i]
-                # Outline with the fill colour closes anti-aliased seams
-                # between adjacent triangles.
-                draw.polygon(pts, fill=c, outline=c)
+                c = int(colors[i])
+                # Flat point list and a packed colour are faster than tuples.
+                # Outline with the fill closes anti-aliased seams.
+                draw.polygon([px[i, 0], py[i, 0],
+                              px[i, 1], py[i, 1],
+                              px[i, 2], py[i, 2]],
+                             fill=c, outline=c)
 
 
 # ======================================================================
@@ -742,7 +1081,7 @@ class MeshViewer(tk.Frame):
 # ======================================================================
 class CustomTitleBar(tk.Frame):
     def __init__(self, root, app, theme_getter):
-        super().__init__(root, bg=theme_getter("header"), height=52)
+        super().__init__(root, bg=theme_getter("header"), height=s(56))
         self.root = root
         self.app = app
         self.c = theme_getter
@@ -751,16 +1090,19 @@ class CustomTitleBar(tk.Frame):
 
         self._drag_x = 0
         self._drag_y = 0
+        self._maximized = False
+        self._normal_geo = None
 
         brand = tk.Frame(self, bg=self.c("header"))
         brand.pack(side="left", padx=(22, 0))
 
-        icon_canvas = tk.Canvas(brand, width=30, height=30,
+        icon_canvas = tk.Canvas(brand, width=s(30), height=s(30),
                                 bg=self.c("header"), highlightthickness=0, bd=0)
-        icon_canvas.pack(side="left", padx=(0, 12))
-        round_rect(icon_canvas, 2, 2, 28, 28, 8,
+        icon_canvas.pack(side="left", padx=(0, s(12)))
+        round_rect(icon_canvas, s(2), s(2), s(28), s(28), s(8),
                    fill=self.c("primary"), outline=self.c("primary"))
-        icon_canvas.create_text(15, 15, text="🖨", font=("Segoe UI Symbol", 12), fill="#ffffff")
+        icon_canvas.create_text(s(15), s(15), text="🖨",
+                                font=("Segoe UI Symbol", 12), fill="#ffffff")
 
         text_frame = tk.Frame(brand, bg=self.c("header"))
         text_frame.pack(side="left")
@@ -775,33 +1117,67 @@ class CustomTitleBar(tk.Frame):
 
         controls = tk.Frame(self, bg=self.c("header"))
         controls.pack(side="right", padx=(0, 14))
-        hov = Design.lighten(self.c("header"), 18)
-        self.btn_minimize = WindowButton(controls, "─", self.c("text_muted"),
-                                         self.root.iconify, self.c("header"), hov)
-        self.btn_maximize = WindowButton(controls, "□", self.c("text_muted"),
+        hov = (Design.darken(self.c("header"), 12)
+               if Design.is_light(self.c("header"))
+               else Design.lighten(self.c("header"), 18))
+        self.btn_minimize = WindowButton(controls, "−", self.c("text_soft"),
+                                         self._minimize, self.c("header"), hov)
+        self.btn_maximize = WindowButton(controls, "□", self.c("text_soft"),
                                          self._toggle_maximize, self.c("header"), hov)
-        self.btn_close = WindowButton(controls, "X", "#ffffff",
+        self.btn_close = WindowButton(controls, "✕", "#ffffff",
                                       self._on_close, self.c("danger"),
                                       Design.lighten(self.c("danger"), 20))
         for b in (self.btn_minimize, self.btn_maximize, self.btn_close):
-            b.pack(side="left", padx=3, pady=10)
+            b.pack(side="left", padx=4, pady=11)
 
         for widget in (self, brand, text_frame, controls):
             widget.bind("<Button-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._on_drag)
+        for widget in (self, brand, text_frame):
+            widget.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
 
     def _start_drag(self, event):
         self._drag_x = event.x
         self._drag_y = event.y
 
     def _on_drag(self, event):
+        if self._maximized:
+            return
         x = self.root.winfo_x() + (event.x - self._drag_x)
         y = self.root.winfo_y() + (event.y - self._drag_y)
         self.root.geometry(f"+{x}+{y}")
 
+    def _minimize(self):
+        # An overrideredirect window cannot be iconified reliably; drop the
+        # custom frame for a moment so Windows can minimize it, then restore.
+        self.root.overrideredirect(False)
+        self.root.update_idletasks()
+        self.root.iconify()
+        self.root.after(220, self._after_minimize)
+
+    def _after_minimize(self):
+        try:
+            normal = self.root.state() == "normal" and self.root.winfo_viewable()
+        except Exception:
+            normal = True
+        if normal:
+            self.root.overrideredirect(True)
+        else:
+            self.root.after(180, self._after_minimize)
+
     def _toggle_maximize(self):
-        state = self.root.state()
-        self.root.state("normal" if state == "zoomed" else "zoomed")
+        if self._maximized:
+            if self._normal_geo:
+                self.root.geometry(self._normal_geo)
+            self._maximized = False
+            self.btn_maximize.set_glyph("□")
+            return
+        self._normal_geo = self.root.geometry()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        self._maximized = True
+        self.root.geometry(f"{sw}x{sh - 48}+0+0")
+        self.btn_maximize.set_glyph("❐")
 
     def _on_close(self):
         self.app._disconnect()
@@ -817,9 +1193,9 @@ class CustomTitleBar(tk.Frame):
                 pass
         self.title_label.configure(bg=header, fg=self.c("header_text"))
         self.subtitle_label.configure(bg=header, fg=self.c("text_muted"))
-        self.btn_minimize.configure(bg=header, fg=self.c("text_muted"))
-        self.btn_maximize.configure(bg=header, fg=self.c("text_muted"))
-        self.btn_close.configure(bg=self.c("danger"), fg="#ffffff")
+        self.btn_minimize.configure(bg=header, fg=self.c("text_soft"))
+        self.btn_maximize.configure(bg=header, fg=self.c("text_soft"))
+        self.btn_close.configure(bg=self.c["danger"], fg="#ffffff")
 
 
 # ======================================================================
@@ -845,14 +1221,16 @@ class BuiltInSlicer:
     def slice_stl(self, stl_path, output_gcode_path,
                   layer_height=0.2, nozzle_diameter=0.4,
                   infill_density=20, print_speed=60,
-                  bed_temp=60, nozzle_temp=200):
-        if not STL_AVAILABLE:
-            raise Exception("numpy-stl not installed. Cannot slice STL files.")
-
+                  bed_temp=60, nozzle_temp=200, vectors=None):
         self._stop = False
-        self.log(f"Loading STL: {stl_path}")
-        your_mesh = mesh.Mesh.from_file(stl_path)
-        vectors = your_mesh.vectors
+        if vectors is None:
+            if not STL_AVAILABLE:
+                raise Exception("numpy-stl not installed. Cannot slice STL files.")
+            self.log(f"Loading model: {stl_path}")
+            vectors = mesh.Mesh.from_file(stl_path).vectors
+        else:
+            self.log(f"Using loaded model: {stl_path}")
+        vectors = np.asarray(vectors, dtype=np.float32)
 
         tri_count = len(vectors)
         self.log(f"Model loaded: {tri_count:,} triangles")
@@ -941,17 +1319,23 @@ class PrinterApp:
     def __init__(self, root):
         self.root = root
         self.root.title("3D Printer Controller")
+        try:
+            Design.SCALE = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        except Exception:
+            Design.SCALE = 1.0
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        win_w = max(1000, min(1250, sw - 80))
-        win_h = max(660, min(845, sh - 100))
+        win_w = min(s(1250), sw - s(40))
+        win_h = min(s(820), sh - s(60))
+        win_w = max(s(980), win_w)
+        win_h = max(s(640), win_h)
         win_x = max(0, (sw - win_w) // 2)
-        win_y = max(0, (sh - win_h) // 2 - 12)
+        win_y = max(0, (sh - win_h) // 2 - s(10))
         self.root.geometry(f"{win_w}x{win_h}+{win_x}+{win_y}")
-        self.root.minsize(min(1000, win_w), min(660, win_h))
-        self.root.configure(bg=Design.DARK["bg"])
+        self.root.minsize(min(s(980), win_w), min(s(640), win_h))
+        self.root.configure(bg=Design.LIGHT["bg"])
 
-        self.dark_mode = True
-        self.c = Design.DARK
+        self.dark_mode = False
+        self.c = Design.LIGHT
 
         self.connection = BluetoothPrinterConnection()
         self.sender = GCodeSender(
@@ -972,6 +1356,7 @@ class PrinterApp:
         self.image_tk = None
         self.stl_mesh = None
         self.stl_filename = None
+        self.model_vectors = None
         self.gcode_path = None
         self.lbl_preview_title = None
 
@@ -988,6 +1373,7 @@ class PrinterApp:
     # UI Construction
     # ------------------------------------------------------------------
     def _build_ui(self):
+        Design.ACTIVE = self.c
         self.root.configure(bg=self.c["bg"])
 
         style = ttk.Style()
@@ -1034,12 +1420,13 @@ class PrinterApp:
         )
 
         # ---- Modern segmented tab bar ----
-        self.tab_bar = tk.Frame(self.root, bg=self.c["surface"], height=64)
+        tk.Frame(self.root, bg=self.c["border"], height=1).pack(side="top", fill="x")
+        self.tab_bar = tk.Frame(self.root, bg=self.c["surface"], height=s(64))
         self.tab_bar.pack(side="top", fill="x")
         self.tab_bar.pack_propagate(False)
 
         self.tab_strip = tk.Frame(self.tab_bar, bg=self.c["surface"])
-        self.tab_strip.pack(side="left", padx=22, pady=11)
+        self.tab_strip.pack(side="left", padx=s(22), pady=s(11))
 
         self.tab_container = tk.Frame(self.root, bg=self.c["bg"])
         self.tab_container.pack(side="top", fill="both", expand=True)
@@ -1067,7 +1454,7 @@ class PrinterApp:
                 outline=self.c["border_light"],
                 hover_bg=self.c["card"],
             )
-            btn.pack(side="left", padx=(0, 7))
+            btn.pack(side="left", padx=(0, s(7)))
 
             frame = tk.Frame(self.tab_container, bg=self.c["bg"])
             frame.place(x=0, y=0, relwidth=1, relheight=1)
@@ -1125,8 +1512,9 @@ class PrinterApp:
         card = RoundedCard(parent,
                            bg=self.c["surface"],
                            parent_bg=self.c["bg"],
+                           border=self.c["border"],
                            radius=16)
-        card.pack(fill="both", expand=True, padx=padx, pady=pady)
+        card.pack(fill="both", expand=True, padx=s(padx), pady=s(pady))
         return card.content
 
     def _section(self, parent, title, subtitle=None):
@@ -1187,7 +1575,7 @@ class PrinterApp:
         self.spinner.pack(side="left", padx=14)
         self.spinner.stop()
 
-        status_frame = tk.Frame(inner, bg=self.c["card"], height=44)
+        status_frame = tk.Frame(inner, bg=self.c["card"], height=s(44))
         status_frame.pack(fill="x", pady=(0, 10))
         status_frame.pack_propagate(False)
         self.lbl_status = tk.Label(status_frame, text="●  Disconnected",
@@ -1215,6 +1603,9 @@ class PrinterApp:
                                insertbackground=self.c["console_fg"],
                                font=Design.FONT_MONO, bd=0, padx=14, pady=12)
         self.txt_log.pack(fill="both", expand=True)
+        self.txt_log.tag_configure("hint", foreground=self.c["text_muted"])
+        self.txt_log.insert("1.0", "Connection log will appear here.\n", "hint")
+        self._console_has_log = False
 
     # ------------------------------------------------------------------
     # Tab: Upload
@@ -1255,9 +1646,9 @@ class PrinterApp:
                            highlightbackground=self.c["border"],
                            highlightthickness=1, bd=0)
         preview.pack(fill="x", pady=(0, 22))
-        preview.configure(width=360, height=190)
+        preview.configure(width=s(360), height=s(190))
         preview.pack_propagate(False)
-        self.canvas_image = tk.Canvas(preview, width=360, height=190,
+        self.canvas_image = tk.Canvas(preview, width=s(360), height=s(190),
                                       bg=self.c["card"], highlightthickness=0, bd=0)
         self.canvas_image.pack(fill="both", expand=True)
         self.upload_preview_mode = "empty"
@@ -1300,7 +1691,7 @@ class PrinterApp:
         self.preview_main.pack(fill="both", expand=True)
 
         # Left info panel
-        self.info_panel = tk.Frame(self.preview_main, bg=self.c["surface"], width=290)
+        self.info_panel = tk.Frame(self.preview_main, bg=self.c["surface"], width=s(290))
         self.info_panel.pack(side="left", fill="y")
         self.info_panel.pack_propagate(False)
 
@@ -1321,7 +1712,7 @@ class PrinterApp:
         self.lbl_model_dims = tk.Label(self.info_card, text="Size: -- × -- × -- mm",
                                        bg=self.c["card"], fg=self.c["text_soft"],
                                        font=Design.FONT_SMALL, justify="left",
-                                       wraplength=200)
+                                       wraplength=s(200))
         self.lbl_model_dims.pack(anchor="w", padx=18, pady=2)
         self.lbl_model_tris = tk.Label(self.info_card, text="Triangles: 0",
                                        bg=self.c["card"], fg=self.c["text_soft"],
@@ -1337,14 +1728,14 @@ class PrinterApp:
         self.lbl_model_status.pack(anchor="w", padx=18, pady=(14, 2))
         self.lbl_model_warn = tk.Label(self.info_card, text="Upload a model to get started.",
                                        bg=self.c["card"], fg=self.c["text_muted"],
-                                       font=("Segoe UI", 8), wraplength=195, justify="left")
+                                       font=("Segoe UI", 8), wraplength=s(195), justify="left")
         self.lbl_model_warn.pack(anchor="w", padx=18, pady=(0, 16))
 
         # Center viewer
         self.viewer_panel = tk.Frame(self.preview_main, bg=self.c["surface"])
         self.viewer_panel.pack(side="left", fill="both", expand=True)
 
-        self.viewer_header = tk.Frame(self.viewer_panel, bg=self.c["surface"], height=42)
+        self.viewer_header = tk.Frame(self.viewer_panel, bg=self.c["surface"], height=s(42))
         self.viewer_header.pack(fill="x")
         self.viewer_header.pack_propagate(False)
         self.lbl_viewer_file = tk.Label(self.viewer_header, text="No model",
@@ -1360,15 +1751,18 @@ class PrinterApp:
                                    highlightthickness=1, bd=0)
         self.plot_frame.pack(fill="both", expand=True)
 
-        self.viewer = MeshViewer(self.plot_frame, bg=self.c["surface"])
+        accent = (44, 160, 122) if Design.is_light(self.c["surface"]) else (96, 165, 250)
+        self.viewer = MeshViewer(self.plot_frame, bg=self.c["surface"],
+                                 bg_bottom=self.c["viewer_bottom"],
+                                 accent=accent)
         self.viewer.pack(fill="both", expand=True)
 
         # Bottom controls
-        self.viewer_ctrl = tk.Frame(self.viewer_panel, bg=self.c["card"], height=46)
+        self.viewer_ctrl = tk.Frame(self.viewer_panel, bg=self.c["card"], height=s(46))
         self.viewer_ctrl.pack(fill="x", side="bottom")
         self.viewer_ctrl.pack_propagate(False)
         ctrl = tk.Frame(self.viewer_ctrl, bg=self.c["card"])
-        ctrl.pack(side="left", padx=18, pady=6)
+        ctrl.pack(side="left", padx=s(18), pady=s(6))
         self.btn_rotate = RoundedButton(ctrl, text="Spin", command=self._toggle_spin,
                                         bg=self.c["card"], fg=self.c["text"],
                                         icon="↻", height=32, radius=8)
@@ -1383,7 +1777,7 @@ class PrinterApp:
         self.btn_reset.pack(side="left")
 
         # Right controls
-        self.controls_panel = tk.Frame(self.preview_main, bg=self.c["surface"], width=150)
+        self.controls_panel = tk.Frame(self.preview_main, bg=self.c["surface"], width=s(150))
         self.controls_panel.pack(side="right", fill="y")
         self.controls_panel.pack_propagate(False)
         tk.Label(self.controls_panel, text="VIEW", bg=self.c["surface"],
@@ -1415,7 +1809,7 @@ class PrinterApp:
         header = self._section(inner, "Print Controls", "Send G-code to your printer over Bluetooth")
         header.pack(anchor="w", pady=(0, 24))
 
-        file_frame = tk.Frame(inner, bg=self.c["card"], height=46)
+        file_frame = tk.Frame(inner, bg=self.c["card"], height=s(46))
         file_frame.pack(fill="x", pady=(0, 22))
         file_frame.pack_propagate(False)
         tk.Label(file_frame, text="Selected file", bg=self.c["card"],
@@ -1505,7 +1899,7 @@ class PrinterApp:
             color = self.c["primary"]
         else:
             icon, title = "⬆", "No file selected"
-            sub = "Browse an STL, image or G-code file"
+            sub = "Browse an STL, OBJ, 3MF, image or G-code"
             color = self.c["text_muted"]
         c.create_text(w / 2, h / 2 - 30, text=icon,
                       font=("Segoe UI Emoji", 22), fill=color)
@@ -1520,6 +1914,9 @@ class PrinterApp:
             filetypes=[
                 ("All supported files", "*.stl *.obj *.3mf *.gcode *.png *.jpg *.jpeg *.bmp *.gif"),
                 ("3D Models", "*.stl *.obj *.3mf"),
+                ("STL files", "*.stl"),
+                ("3MF files", "*.3mf"),
+                ("OBJ files", "*.obj"),
                 ("G-code files", "*.gcode"),
                 ("Image files", "*.png *.jpg *.jpeg *.bmp *.gif"),
                 ("All files", "*.*"),
@@ -1549,18 +1946,31 @@ class PrinterApp:
             except Exception as e:
                 messagebox.showerror("Error", f"Failed to load image: {e}")
 
-        if ext == ".stl" and STL_AVAILABLE:
+        if ext in (".stl", ".obj", ".3mf"):
             try:
-                self.stl_mesh = mesh.Mesh.from_file(filepath)
+                self.root.configure(cursor="watch")
+                self.root.update_idletasks()
+                vectors = load_mesh_vectors(filepath)
+                self.model_vectors = np.asarray(vectors, dtype=np.float32)
+                self.stl_mesh = MeshVectors(self.model_vectors)
                 self.stl_filename = filepath
-                self._log(f"STL loaded: {filepath} ({len(self.stl_mesh.vectors)} triangles)")
+                self._log(f"{ext.upper().lstrip('.')} loaded: {filepath} "
+                          f"({len(self.model_vectors):,} triangles)")
                 self.upload_preview_mode = "model"
                 self._draw_upload_box()
                 self._switch_tab("preview")
                 self.lbl_viewer_file.configure(text=os.path.basename(filepath))
                 self._draw_stl_model()
             except Exception as e:
-                messagebox.showerror("Error", f"Failed to load STL: {e}")
+                self.model_vectors = None
+                messagebox.showerror("Error", f"Failed to load model: {e}")
+            finally:
+                try:
+                    self.root.configure(cursor="")
+                except Exception:
+                    pass
+        else:
+            self.model_vectors = None
 
         if ext == ".gcode":
             self.gcode_path = filepath
@@ -1575,6 +1985,7 @@ class PrinterApp:
         self.image_tk = None
         self.stl_mesh = None
         self.stl_filename = None
+        self.model_vectors = None
         self.gcode_path = None
         self.lbl_upload_file.configure(text="No file selected")
         self.lbl_print_file.configure(text="None")
@@ -1628,6 +2039,7 @@ class PrinterApp:
                 layer_height=0.2, nozzle_diameter=0.4,
                 infill_density=20, print_speed=60,
                 bed_temp=60, nozzle_temp=200,
+                vectors=self.model_vectors,
             )
             self.root.after(0, self._slicing_finished, success, output_path)
         except Exception as e:
@@ -1817,6 +2229,9 @@ class PrinterApp:
         self.root.after(100, self._poll_ui_queue)
 
     def _log(self, message):
+        if not getattr(self, "_console_has_log", True):
+            self.txt_log.delete("1.0", tk.END)
+            self._console_has_log = True
         self.txt_log.insert(tk.END, message + "\n")
         self.txt_log.see(tk.END)
 
@@ -1854,7 +2269,30 @@ class PrinterApp:
                 text=os.path.basename(self.stl_filename) if self.stl_filename else "Model")
 
         if hasattr(self, "viewer"):
+            if tri_count > self.viewer.HQ_TRIS:
+                self.lbl_model_status.configure(text="OPTIMIZING...",
+                                                fg=self.c["warning"])
+                self.lbl_model_warn.configure(
+                    text="Simplifying dense mesh for a smooth, solid preview...")
+                self.root.update_idletasks()
             self.viewer.load_vectors(vectors)
+            if tri_count > 1000000:
+                self.lbl_model_status.configure(text="HIGH DETAIL",
+                                                fg=self.c["warning"])
+                self.lbl_model_warn.configure(
+                    text=f"{tri_count:,} triangles — preview uses optimized detail "
+                         "for smooth orbiting.")
+            elif tri_count > self.viewer.HQ_TRIS:
+                self.lbl_model_status.configure(text="OPTIMIZED",
+                                                fg=self.c["warning"])
+                self.lbl_model_warn.configure(
+                    text="Preview simplified for smooth orbiting; slicing uses "
+                         "the full mesh.")
+            else:
+                self.lbl_model_status.configure(text="CHECKED",
+                                                fg=self.c["success"])
+                self.lbl_model_warn.configure(
+                    text="Model is ready for slicing and printing.")
 
     def _toggle_spin(self):
         if not hasattr(self, "viewer"):
