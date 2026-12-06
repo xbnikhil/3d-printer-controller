@@ -506,6 +506,44 @@ class RoundedCard(tk.Canvas):
 
 
 # ======================================================================
+# Status pill (small rounded badge)
+# ======================================================================
+class StatusPill(tk.Canvas):
+    def __init__(self, parent, text, bg, fg, dot_color, border,
+                 height=28, padx=13):
+        self._font = Design.FONT_SMALL
+        f = tkfont.Font(font=self._font)
+        self._text = text
+        self._pad = s(padx)
+        self._dot = s(3)
+        width = f.measure(text) + self._pad * 2 + self._dot * 2 + s(8)
+        super().__init__(parent, width=width, height=s(height),
+                         bg=parent.cget("bg"), bd=0, highlightthickness=0)
+        self._bg = bg
+        self._fg = fg
+        self._dot_color = dot_color
+        self._border = border
+        self._height = s(height)
+        self.bind("<Configure>", lambda e: self._draw())
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 4 or h < 4:
+            return
+        round_rect(self, 1, 1, w - 1, h - 1, min(h // 2, s(14)),
+                   fill=self._bg, outline=self._border, width=1)
+        cy = h / 2
+        x = self._pad + self._dot
+        r = self._dot
+        self.create_oval(x - r, cy - r, x + r, cy + r,
+                         fill=self._dot_color, outline=self._dot_color)
+        self.create_text(x + r + s(7), cy, text=self._text,
+                         anchor="w", font=self._font, fill=self._fg)
+
+
+# ======================================================================
 # Spinner
 # ======================================================================
 class Spinner(tk.Canvas):
@@ -548,20 +586,21 @@ class Spinner(tk.Canvas):
 
 
 # ======================================================================
-# Window control button (custom drawn pill)
+# Window control button — flat, minimal, hand-drawn glyphs
 # ======================================================================
 class WindowButton(tk.Canvas):
-    def __init__(self, parent, glyph, color, command, bg, hover,
-                 width=48, height=36, font_size=16, radius=9):
+    def __init__(self, parent, kind, command, bg, hover_bg, icon_color,
+                 hover_icon=None, hover_radius=8, width=46, height=32):
         super().__init__(parent, width=s(width), height=s(height),
                          bg=bg, bd=0, highlightthickness=0)
-        self._glyph = glyph
-        self._color = color
-        self._bg = bg
-        self._hover_bg = hover
+        self._kind = kind            # "min" | "max" | "close"
         self._command = command
-        self._font_size = font_size
-        self._radius = s(radius)
+        self._bg = bg
+        self._hover_bg = hover_bg
+        self._icon = icon_color
+        self._hover_icon = hover_icon or icon_color
+        self._radius = s(hover_radius)
+        self._maximized = False
         self._over = False
         try:
             tk.Canvas.configure(self, cursor="hand2")
@@ -576,17 +615,37 @@ class WindowButton(tk.Canvas):
     def _draw(self):
         self.delete("all")
         w, h = self.winfo_width(), self.winfo_height()
-        if w < 2:
+        if w < 2 or h < 2:
             return
         bg = self._hover_bg if self._over else self._bg
-        round_rect(self, 1, 1, w - 1, h - 1, self._radius,
-                   fill=bg, outline=bg)
-        self.create_text(w / 2, h / 2 - 1, text=self._glyph,
-                         font=("Segoe UI", self._font_size, "bold"),
-                         fill=self._color)
+        fg = self._hover_icon if self._over else self._icon
+        round_rect(self, 1, 1, w - 1, h - 1, self._radius, fill=bg, outline=bg)
+        cx, cy = w / 2, h / 2
+        line = max(1, int(round(1.55 * Design.SCALE)))
+        icon = s(5)
+        if self._kind == "min":
+            self.create_line(cx - icon, cy, cx + icon, cy,
+                             fill=fg, width=line, capstyle=tk.ROUND)
+        elif self._kind == "max":
+            if self._maximized:
+                off = s(2)
+                self._square(cx - icon - off, cy - icon - off,
+                             cx + icon - off - s(2), cy + icon - off - s(2),
+                             fg, line)
+            self._square(cx - icon + s(2), cy - icon + s(2),
+                         cx + icon, cy + icon, fg, line)
+        else:  # close
+            self.create_line(cx - icon, cy - icon, cx + icon, cy + icon,
+                             fill=fg, width=line, capstyle=tk.ROUND)
+            self.create_line(cx + icon, cy - icon, cx - icon, cy + icon,
+                             fill=fg, width=line, capstyle=tk.ROUND)
 
-    def set_glyph(self, glyph):
-        self._glyph = glyph
+    def _square(self, x1, y1, x2, y2, color, line):
+        round_rect(self, x1, y1, x2, y2, s(2), fill="",
+                   outline=color, width=line)
+
+    def set_maximized(self, maximized):
+        self._maximized = maximized
         self._draw()
 
     def _enter(self, e):
@@ -600,11 +659,17 @@ class WindowButton(tk.Canvas):
     def configure(self, **kwargs):
         if "bg" in kwargs:
             self._bg = kwargs.pop("bg")
-            self._hover_bg = (
-                Design.darken(self._bg, 14) if Design.is_light(self._bg)
-                else Design.lighten(self._bg, 14))
+            if "hover_bg" not in kwargs:
+                self._hover_bg = (
+                    Design.darken(self._bg, 12) if Design.is_light(self._bg)
+                    else Design.lighten(self._bg, 16))
+        if "hover_bg" in kwargs:
+            self._hover_bg = kwargs.pop("hover_bg")
         if "fg" in kwargs:
-            self._color = kwargs.pop("fg")
+            self._icon = kwargs.pop("fg")
+            self._hover_icon = self._icon
+        if "hover_fg" in kwargs:
+            self._hover_icon = kwargs.pop("hover_fg")
         tk.Canvas.configure(self, **kwargs)
         self._draw()
 
@@ -623,10 +688,11 @@ class MeshViewer(tk.Frame):
     Low-detail while interacting, high-detail when idle.
     """
 
-    DRAG_TRIS = 5000
-    HQ_TRIS = 45000
+    DRAG_TRIS = 8000
+    HQ_TRIS = 400000  # keep full detail up to this count; above it simplify
     SS = 2  # supersampling factor
-    SS_MAX_TRIS = 22000  # above this, render at 1x to stay responsive
+    SS_MAX_TRIS = 30000  # above this, render at 1x to stay responsive
+    PROGRESSIVE_MIN = 30000  # draw bigger idle meshes in timed chunks
 
     def __init__(self, parent, bg="#ffffff", accent=(44, 160, 122),
                  bg_bottom=None):
@@ -670,6 +736,8 @@ class MeshViewer(tk.Frame):
         self._interacting = False
         self._spin_job = None
         self._render_job = None
+        self._prog = None
+        self._prog_job = None
         self._want_hq = True
         self._empty = True
 
@@ -709,7 +777,8 @@ class MeshViewer(tk.Frame):
         # Dense meshes must be simplified by merging vertices into a spatial
         # grid. Picking a random/even subset of triangles leaves holes and
         # renders as sparse noise, which is what large STL files looked like.
-        self.hq = self._simplify(centered, self.HQ_TRIS)
+        target_hq = 250000 if len(centered) > 1000000 else self.HQ_TRIS
+        self.hq = self._simplify(centered, target_hq)
         self.drag = self._simplify(self.hq, self.DRAG_TRIS)
         # Face normals are cached in model space; the light is rotated into
         # model space each frame, so no per-frame cross products are needed.
@@ -855,11 +924,13 @@ class MeshViewer(tk.Frame):
 
     def _on_configure(self, event):
         if event.width > 4 and event.height > 4:
+            self._cancel_progressive()
             self._schedule_render(hq=not self._interacting)
 
     def _on_press(self, event):
         if event.num == 3:
             return
+        self._cancel_progressive()
         self._drag_mode = "orbit"
         self._px, self._py = event.x, event.y
 
@@ -947,6 +1018,15 @@ class MeshViewer(tk.Frame):
                 continue
         return ImageFont.load_default()
 
+    def _cancel_progressive(self):
+        if self._prog_job is not None:
+            try:
+                self.after_cancel(self._prog_job)
+            except Exception:
+                pass
+        self._prog_job = None
+        self._prog = None
+
     def _render(self, hq):
         w = self.canvas.winfo_width()
         h = self.canvas.winfo_height()
@@ -962,6 +1042,16 @@ class MeshViewer(tk.Frame):
             tris = self.hq if hq else self.drag
             normals = self.hq_n if hq else self.drag_n
             S = self.SS if (hq and len(tris) <= self.SS_MAX_TRIS) else 1
+
+        self._cancel_progressive()
+
+        # Dense idle meshes are drawn in chunks so the UI keeps responding
+        # while a high-detail frame is refined.
+        if (tris is not None and hq and not self._interacting
+                and len(tris) > self.PROGRESSIVE_MIN):
+            self._start_progressive(tris, normals, w, h, S)
+            return
+
         W, H = w * S, h * S
         img = self._background(W, H).copy()
         draw = ImageDraw.Draw(img)
@@ -970,7 +1060,9 @@ class MeshViewer(tk.Frame):
             self._draw_empty(draw, W, H, S)
         else:
             self._draw_mesh(draw, tris, normals, W, H, S)
+        self._apply_image(img, S, w, h)
 
+    def _apply_image(self, img, S, w, h):
         if S > 1:
             try:
                 final = img.resize((w, h), Image.LANCZOS)
@@ -980,10 +1072,46 @@ class MeshViewer(tk.Frame):
             final = img
         self._photo = ImageTk.PhotoImage(final)
         if self._img_id is None:
-            self._img_id = self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+            self._img_id = self.canvas.create_image(0, 0, anchor="nw",
+                                                    image=self._photo)
         else:
             self.canvas.itemconfigure(self._img_id, image=self._photo)
             self.canvas.coords(self._img_id, 0, 0)
+
+    def _start_progressive(self, tris, normals, w, h, S):
+        W, H = w * S, h * S
+        img = self._background(W, H).copy()
+        draw = ImageDraw.Draw(img)
+        prep = self._mesh_prep(tris, normals, W, H, S)
+        order = prep["order"]
+        if len(order) == 0:
+            self._apply_image(img, S, w, h)
+            return
+        chunk = max(1500, int(math.ceil(len(order) / 20.0)))
+        self._prog = {
+            "img": img, "draw": draw, "prep": prep, "order": order,
+            "i": 0, "chunk": chunk, "w": w, "h": h, "S": S, "ticks": 0,
+        }
+        self._prog_job = self.after(1, self._prog_tick)
+
+    def _prog_tick(self):
+        p = self._prog
+        if not p:
+            self._prog_job = None
+            return
+        i = p["i"]
+        end = min(len(p["order"]), i + p["chunk"])
+        self._draw_range(p["draw"], p["prep"], p["order"], i, end)
+        p["i"] = end
+        p["ticks"] += 1
+        if end < len(p["order"]):
+            if p["ticks"] % 3 == 0:
+                self._apply_image(p["img"], p["S"], p["w"], p["h"])
+            self._prog_job = self.after(1, self._prog_tick)
+        else:
+            self._apply_image(p["img"], p["S"], p["w"], p["h"])
+            self._prog = None
+            self._prog_job = None
 
     def _draw_empty(self, draw, W, H, S):
         cx, cy = W / 2, H / 2
@@ -1020,9 +1148,7 @@ class MeshViewer(tk.Frame):
         draw.text((cx - hw / 2, H - 40 * S), hint,
                   font=font2, fill=tuple(int(c) for c in hint_rgb))
 
-    def _draw_mesh(self, draw, tris, normals, W, H, S):
-        if tris is None or len(tris) == 0:
-            return
+    def _mesh_prep(self, tris, normals, W, H, S):
         R = self._rotation()
         V = tris @ R.T  # (N,3,3) in view space
 
@@ -1030,17 +1156,26 @@ class MeshViewer(tk.Frame):
         if normals is not None:
             light_local = (R.T @ self.light).astype(np.float32)
             diffuse = np.abs(normals @ light_local)
+            # Blinn-Phong highlight: makes fine surface detail readable.
+            view_local = (R.T @ np.array([0.0, 0.0, 1.0],
+                                         dtype=np.float32))
+            half_v = light_local + view_local
+            half_v /= max(1e-6, float(np.linalg.norm(half_v)))
+            specular = np.abs(normals @ half_v) ** 26
         else:
             diffuse = np.abs(V[:, :, 2])
+            specular = np.zeros(len(V), dtype=np.float32)
 
-        # Soft key light + ambient + subtle fresnel rim for depth.
-        intensity = 0.32 + 0.68 * np.power(np.clip(diffuse, 0.0, 1.0), 0.9)
+        # Soft key light + ambient + fresnel rim + gloss.
+        intensity = 0.28 + 0.72 * np.power(np.clip(diffuse, 0.0, 1.0), 0.9)
         if normals is not None:
             view_z = np.abs(normals @ R[2].astype(np.float32))
             fresnel = (1.0 - view_z) ** 2
-            rim_amt = (0.12 * fresnel)[:, None]
+            rim_amt = (0.10 * fresnel)[:, None]
+            spec_amt = (0.42 * specular)[:, None]
         else:
             rim_amt = 0.0
+            spec_amt = 0.0
 
         depth = V[:, :, 2].mean(axis=1)
         order = np.argsort(depth)
@@ -1050,7 +1185,8 @@ class MeshViewer(tk.Frame):
         cy = H / 2 + self.pan[1] * S
 
         base = np.clip(self.accent[None, :] * intensity[:, None] +
-                       self.rim[None, :] * rim_amt, 0, 255).astype(np.int32)
+                       self.rim[None, :] * rim_amt +
+                       255.0 * spec_amt, 0, 255).astype(np.int32)
         # PIL reads an integer fill as 0xBBGGRR, so pack blue first.
         colors = (base[:, 2] << 16) | (base[:, 1] << 8) | base[:, 0]
 
@@ -1058,15 +1194,24 @@ class MeshViewer(tk.Frame):
         px = cx + V[:, :, 0] * scale
         py = cy - V[:, :, 1] * scale
 
-        if self.wireframe:
-            line_color = tuple(int(c) for c in self.accent.tolist())
-            width = max(1, S // 2)
-            for i in order:
+        return {
+            "px": px, "py": py, "colors": colors, "order": order,
+            "wire": self.wireframe,
+            "line_color": tuple(int(c) for c in self.accent.tolist()),
+            "width": max(1, S // 2),
+        }
+
+    def _draw_range(self, draw, prep, order, start, end):
+        px, py, colors = prep["px"], prep["py"], prep["colors"]
+        if prep["wire"]:
+            for k in range(start, end):
+                i = order[k]
                 draw.line([(px[i, 0], py[i, 0]), (px[i, 1], py[i, 1]),
                            (px[i, 2], py[i, 2]), (px[i, 0], py[i, 0])],
-                          fill=line_color, width=width)
+                          fill=prep["line_color"], width=prep["width"])
         else:
-            for i in order:
+            for k in range(start, end):
+                i = order[k]
                 c = int(colors[i])
                 # Flat point list and a packed colour are faster than tuples.
                 # Outline with the fill closes anti-aliased seams.
@@ -1074,6 +1219,12 @@ class MeshViewer(tk.Frame):
                               px[i, 1], py[i, 1],
                               px[i, 2], py[i, 2]],
                              fill=c, outline=c)
+
+    def _draw_mesh(self, draw, tris, normals, W, H, S):
+        if tris is None or len(tris) == 0:
+            return
+        prep = self._mesh_prep(tris, normals, W, H, S)
+        self._draw_range(draw, prep, prep["order"], 0, len(prep["order"]))
 
 
 # ======================================================================
@@ -1117,18 +1268,21 @@ class CustomTitleBar(tk.Frame):
 
         controls = tk.Frame(self, bg=self.c("header"))
         controls.pack(side="right", padx=(0, 14))
-        hov = (Design.darken(self.c("header"), 12)
+        hov = (Design.darken(self.c("header"), 10)
                if Design.is_light(self.c("header"))
                else Design.lighten(self.c("header"), 18))
-        self.btn_minimize = WindowButton(controls, "−", self.c("text_soft"),
-                                         self._minimize, self.c("header"), hov)
-        self.btn_maximize = WindowButton(controls, "□", self.c("text_soft"),
-                                         self._toggle_maximize, self.c("header"), hov)
-        self.btn_close = WindowButton(controls, "✕", "#ffffff",
-                                      self._on_close, self.c("danger"),
-                                      Design.lighten(self.c("danger"), 20))
+        self.btn_minimize = WindowButton(
+            controls, "min", self._minimize,
+            self.c("header"), hov, self.c("text_soft"))
+        self.btn_maximize = WindowButton(
+            controls, "max", self._toggle_maximize,
+            self.c("header"), hov, self.c("text_soft"))
+        self.btn_close = WindowButton(
+            controls, "close", self._on_close,
+            self.c("header"), self.c("danger"), self.c("text_soft"),
+            hover_icon="#ffffff")
         for b in (self.btn_minimize, self.btn_maximize, self.btn_close):
-            b.pack(side="left", padx=4, pady=11)
+            b.pack(side="left", padx=s(3), pady=s(12))
 
         for widget in (self, brand, text_frame, controls):
             widget.bind("<Button-1>", self._start_drag)
@@ -1170,14 +1324,14 @@ class CustomTitleBar(tk.Frame):
             if self._normal_geo:
                 self.root.geometry(self._normal_geo)
             self._maximized = False
-            self.btn_maximize.set_glyph("□")
+            self.btn_maximize.set_maximized(False)
             return
         self._normal_geo = self.root.geometry()
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         self._maximized = True
-        self.root.geometry(f"{sw}x{sh - 48}+0+0")
-        self.btn_maximize.set_glyph("❐")
+        self.root.geometry(f"{sw}x{sh - s(48)}+0+0")
+        self.btn_maximize.set_maximized(True)
 
     def _on_close(self):
         self.app._disconnect()
@@ -1193,9 +1347,12 @@ class CustomTitleBar(tk.Frame):
                 pass
         self.title_label.configure(bg=header, fg=self.c("header_text"))
         self.subtitle_label.configure(bg=header, fg=self.c("text_muted"))
-        self.btn_minimize.configure(bg=header, fg=self.c("text_soft"))
-        self.btn_maximize.configure(bg=header, fg=self.c("text_soft"))
-        self.btn_close.configure(bg=self.c["danger"], fg="#ffffff")
+        hov = (Design.darken(header, 10) if Design.is_light(header)
+               else Design.lighten(header, 18))
+        for b in (self.btn_minimize, self.btn_maximize):
+            b.configure(bg=header, hover_bg=hov, fg=self.c("text_soft"))
+        self.btn_close.configure(bg=header, hover_bg=self.c("danger"),
+                                 fg=self.c("text_soft"), hover_fg="#ffffff")
 
 
 # ======================================================================
@@ -1368,6 +1525,8 @@ class PrinterApp:
         self._build_ui()
         self._refresh_ports()
         self.root.after(100, self._poll_ui_queue)
+        self.root.bind("<Control-o>", lambda e: self._browse_unified())
+        self.root.bind("<F5>", lambda e: self._refresh_ports())
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -1448,7 +1607,7 @@ class PrinterApp:
                 fg=self.c["text_soft"],
                 font=Design.FONT_NAV,
                 height=40,
-                radius=20,
+                radius=8,
                 parent_bg=self.c["surface"],
                 padx=20,
                 outline=self.c["border_light"],
@@ -1464,11 +1623,12 @@ class PrinterApp:
             self.tabs.append({"name": name, "btn": btn, "frame": frame})
             btn._command = lambda n=name: self._switch_tab(n)
 
-        # right side small badge
-        self.tab_hint = tk.Label(self.tab_bar, text="ESP32 · Bluetooth SPP",
-                                 bg=self.c["surface"], fg=self.c["text_muted"],
-                                 font=Design.FONT_SMALL)
-        self.tab_hint.pack(side="right", padx=24)
+        # right side status badge
+        self.tab_hint = StatusPill(
+            self.tab_bar, "ESP32 · Bluetooth SPP",
+            bg=self.c["card"], fg=self.c["text_soft"],
+            dot_color=self.c["primary"], border=self.c["border"])
+        self.tab_hint.pack(side="right", padx=s(24))
 
         self.tab_divider = tk.Frame(self.root, bg=self.c["border"], height=1)
         self.tab_divider.pack(side="top", fill="x")
@@ -1519,8 +1679,8 @@ class PrinterApp:
 
     def _section(self, parent, title, subtitle=None):
         container = tk.Frame(parent, bg=self.c["surface"])
-        bar = tk.Frame(container, bg=self.c["primary"], width=3, height=18)
-        bar.pack(side="left", padx=(0, 12), pady=2)
+        bar = tk.Frame(container, bg=self.c["primary"], width=s(3), height=s(18))
+        bar.pack(side="left", padx=(0, s(12)), pady=s(2))
         bar.pack_propagate(False)
         f = tk.Frame(container, bg=self.c["surface"])
         f.pack(side="left", fill="x")
@@ -1930,10 +2090,31 @@ class PrinterApp:
         self.lbl_upload_file.configure(text=self.uploaded_file)
         self.lbl_print_file.configure(text=self.uploaded_file)
         self.btn_clear.set_disabled(False)
-        self.btn_slice.set_disabled(False)
         self._log(f"File selected: {filepath}")
 
         ext = os.path.splitext(filepath)[1].lower()
+        # Drop state from the previous selection so Print/Slice never send
+        # or convert an old file by mistake.
+        self.gcode_path = None
+        self.model_vectors = None
+        self.uploaded_image = None
+        self.image_tk = None
+        self.stl_mesh = None
+        is_mesh = ext in (".stl", ".obj", ".3mf")
+        self.btn_slice.set_disabled(not is_mesh)
+        self.lbl_slice_info.configure(
+            text=(f"Ready to slice {self.uploaded_file}."
+                  if is_mesh else "Only STL, OBJ or 3MF files can be sliced."))
+        if not is_mesh:
+            self._draw_empty_volume()
+            self.lbl_model_name.configure(text="No model loaded")
+            self.lbl_model_dims.configure(text="Size: -- × -- × -- mm")
+            self.lbl_model_tris.configure(text="Triangles: 0")
+            self.lbl_model_unit.configure(text="Source unit: --")
+            self.lbl_model_status.configure(text="NOT CHECKED",
+                                            fg=self.c["warning"])
+            self.lbl_model_warn.configure(text="Upload a model to get started.")
+            self.lbl_viewer_file.configure(text="No model")
 
         if ext in (".png", ".jpg", ".jpeg", ".bmp", ".gif"):
             try:

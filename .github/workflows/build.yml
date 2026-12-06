@@ -47,7 +47,8 @@ jobs:
             Automatic Windows EXE build from commit ${{ github.sha }}.
             Download `3DPrinterController.exe` below and run it - no Python install required.
 
-            New in this build: bright light UI, crisp high-DPI rendering, working
-            minimize / maximize, a smooth solid 3D viewer that handles dense
-            million-triangle meshes, and STL / OBJ / 3MF upload support.
+            New in this build: bright light UI, crisp high-DPI rendering, minimal
+            Windows-style window controls, 8px rounded tabs, a full-detail 3D
+            viewer with progressive refinement for dense meshes, and STL / OBJ /
+            3MF upload support.
           files: EXE_Software/dist/3DPrinterController.exe

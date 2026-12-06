@@ -15,7 +15,7 @@ Every push to `main` automatically builds a fresh EXE via GitHub Actions and pub
 - **Bright light UI** with a rounded segmented tab bar (Home / Upload / Preview / Print)
 - **Crisp high-DPI rendering** — native pixels and scaled layout on 125% / 150% displays
 - **Smooth built-in 3D viewer** — solid shaded rendering with orbit, zoom, pan, spin, wireframe and reset
-- **Dense STL support** — vertex-clustering simplification keeps million-triangle models solid and smooth
+- **Dense STL support** — full detail up to 400k triangles, progressive chunked refinement above it, so million-triangle models stay solid and smooth
 - **Upload & slice** STL, OBJ and 3MF models with the built-in G-code slicer
 - **Bluetooth SPP printing** with live console, progress, pause / resume / stop
 - **Standalone EXE** — download and run, no Python install required
