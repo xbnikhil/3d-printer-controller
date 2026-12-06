@@ -10,6 +10,14 @@ Grab the latest pre-built Windows EXE from the **Releases** page:
 
 Every push to `main` automatically builds a fresh EXE via GitHub Actions and publishes it as a release.
 
+## Features
+
+- **Modern dark UI** with a rounded segmented tab bar (Home / Upload / Preview / Print)
+- **Smooth built-in 3D viewer** — solid shaded rendering with orbit, zoom, pan, spin, wireframe and reset
+- **Upload & slice** STL models with the built-in G-code slicer
+- **Bluetooth SPP printing** with live console, progress, pause / resume / stop
+- **Standalone EXE** — download and run, no Python install required
+
 ## How It Works
 
 ```
@@ -49,8 +57,8 @@ Project 3D/
 
 ### Software
 - Arduino IDE (for ESP32 firmware)
-- Python 3.8+ (for EXE software)
-- `pyserial`, `tkinter` (usually built-in with Python)
+- Python 3.9+ (for EXE software)
+- `pyserial`, `Pillow`, `numpy`, `numpy-stl`, `tkinter` (usually built-in with Python)
 
 ## Quick Start
 
