@@ -42,24 +42,29 @@ bool printing = false;
 unsigned long lastLedBlink = 0;
 bool ledState = false;
 bool wifiIsAP = false;
+bool btWasConnected = false;
 String wifiModeText = "off";
 
 // ==================== OUTPUT HELPERS ====================
 void sendLine(const String &line) {
   Serial.println(line);
   SerialBT.println(line);
+#if ENABLE_WIFI
   for (int i = 0; i < 2; i++) {
     if (tcpClients[i] && tcpClients[i].connected()) {
       tcpClients[i].println(line);
     }
   }
+#endif
 }
 
 int tcpClientCount() {
   int n = 0;
+#if ENABLE_WIFI
   for (int i = 0; i < 2; i++) {
     if (tcpClients[i] && tcpClients[i].connected()) n++;
   }
+#endif
   return n;
 }
 
@@ -109,6 +114,10 @@ void setupPins() {
 }
 
 void setupWifi() {
+#if !ENABLE_WIFI
+  wifiModeText = "disabled";
+  return;
+#else
   if (strlen(WIFI_SSID) > 0) {
     Serial.printf("Joining Wi-Fi: %s\n", WIFI_SSID);
     WiFi.mode(WIFI_STA);
@@ -138,6 +147,7 @@ void setupWifi() {
   Serial.print(AP_SSID);
   Serial.print("  IP: ");
   Serial.println(WiFi.softAPIP());
+#endif
 }
 
 void setupMdns() {
@@ -153,20 +163,29 @@ void setup() {
   usbBuffer.reserve(160);
   setupPins();
 
+  SerialBT.enableSSP();
+  SerialBT.setPin(BT_PIN);
   SerialBT.begin(BT_DEVICE_NAME);
-  Serial.println("Bluetooth SPP started: " + String(BT_DEVICE_NAME));
+  Serial.println("Bluetooth SPP started: " + String(BT_DEVICE_NAME) +
+                 "  PIN: " + String(BT_PIN));
 
   setupWifi();
+#if ENABLE_WIFI
   setupMdns();
   tcpServer.begin();
+#endif
 
   delay(300);
   sendLine(String("3D Printer Controller ESP32 v") + FW_VERSION);
   sendLine(String("BT: ") + BT_DEVICE_NAME);
+#if ENABLE_WIFI
   sendLine(String("WiFi: ") + wifiModeText + " port " + TCP_PORT);
   if (wifiIsAP) {
     sendLine(String("Join Wi-Fi: ") + AP_SSID + " / " + AP_PASSWORD);
   }
+#else
+  sendLine("WiFi: disabled (Bluetooth-only test build)");
+#endif
   sendLine("Ready");
   sendLine("ok");
 }
@@ -203,6 +222,9 @@ void readUsb() {
 }
 
 void readTcp() {
+#if !ENABLE_WIFI
+  return;
+#else
   WiFiClient incoming = tcpServer.available();
   if (incoming) {
     bool placed = false;
@@ -234,6 +256,7 @@ void readTcp() {
       tcpClients[i].stop();
     }
   }
+#endif
 }
 
 // ==================== COMMANDS ====================
@@ -394,7 +417,19 @@ void emergencyStop() {
 void loop() {
   readBt();
   readUsb();
+#if ENABLE_WIFI
   readTcp();
+#endif
+
+  bool btNow = SerialBT.hasClient();
+  if (btNow && !btWasConnected) {
+    sendLine("Bluetooth connected");
+    sendLine("ok");
+  }
+  if (!btNow && btWasConnected) {
+    Serial.println("Bluetooth client disconnected");
+  }
+  btWasConnected = btNow;
 
   readTemperature();
   controlHeater();

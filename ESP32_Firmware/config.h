@@ -4,8 +4,12 @@
 // 3D Printer Controller - ESP32 configuration
 // ------------------------------------------------------------------
 
-#define FW_VERSION        "2.0"
+#define FW_VERSION        "2.1"
 #define BT_DEVICE_NAME    "3D_Printer_ESP32"
+#define BT_PIN            "1234"             // PIN if Windows asks while pairing
+
+// Set to 0 for a Bluetooth-only test build (disables Wi-Fi/TCP).
+#define ENABLE_WIFI       1
 
 // Wi-Fi station mode. Leave WIFI_SSID empty to always start the access point.
 // If filled, the ESP32 first tries to join your router; if that fails it

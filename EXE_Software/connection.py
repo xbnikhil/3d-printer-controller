@@ -52,6 +52,49 @@ class PrinterConnection:
         """Best-effort list of ports that look like Bluetooth SPP."""
         return [p.device for p in serial.tools.list_ports.comports()]
 
+    @staticmethod
+    def find_printer_ports(baudrate=115200, timeout=1.6):
+        """Probe serial/Bluetooth ports and return ones that answer M105.
+
+        Windows creates several 'Standard Serial over Bluetooth link' ports.
+        Only one belongs to the ESP32 and is an outgoing SPP port. This opens
+        each candidate, sends M105 and waits for an 'ok' reply.
+        """
+        found = []
+        for dev, desc in PrinterConnection.list_port_details():
+            low = (desc or "").lower()
+            if not any(k in low for k in ("bluetooth", "serial", "spp")):
+                continue
+            s = None
+            try:
+                s = serial.Serial(dev, baudrate=baudrate, timeout=0.2,
+                                  write_timeout=0.6)
+                try:
+                    s.reset_input_buffer()
+                except Exception:
+                    pass
+                s.write(b"M105\n")
+                s.flush()
+                deadline = time.time() + timeout
+                data = b""
+                while time.time() < deadline:
+                    chunk = s.read(128)
+                    if chunk:
+                        data += chunk
+                    if b"ok" in data.lower():
+                        break
+                if b"ok" in data.lower():
+                    found.append((dev, desc))
+            except Exception:
+                pass
+            finally:
+                try:
+                    if s:
+                        s.close()
+                except Exception:
+                    pass
+        return found
+
     # ------------------------------------------------------------------
     # Connect / disconnect
     # ------------------------------------------------------------------
@@ -67,8 +110,21 @@ class PrinterConnection:
             self.baudrate = baudrate
             self.connected = True
             self._start_reader()
+            ok, _ = self.send_and_wait("M105", expected="ok", timeout=2.5)
+            if not ok:
+                self.disconnect()
+                return False, (
+                    "Bluetooth port opened but the ESP32 did not reply. "
+                    "Choose the SPP port (Standard Serial over Bluetooth "
+                    "link), not CP2102. If it is the SPP port, remove the "
+                    "device in Windows and pair again (PIN 1234).")
             return True, f"Connected to {port} (Bluetooth)"
         except Exception as e:
+            try:
+                if self.serial:
+                    self.serial.close()
+            except Exception:
+                pass
             self.serial = None
             self.connected = False
             return False, f"Bluetooth connection failed: {e}"
@@ -91,6 +147,13 @@ class PrinterConnection:
             self.port = f"{host}:{port}"
             self.connected = True
             self._start_reader()
+            ok, _ = self.send_and_wait("M105", expected="ok", timeout=2.5)
+            if not ok:
+                self.disconnect()
+                return False, (
+                    "TCP connected but the ESP32 did not reply. Check the "
+                    "IP address and port 8888, and that the PC is on the "
+                    "same Wi-Fi network.")
             return True, f"Connected to {host}:{port} (Wi-Fi)"
         except Exception as e:
             try:

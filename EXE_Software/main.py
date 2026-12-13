@@ -881,6 +881,12 @@ class ConnectionWindow(tk.Toplevel):
                                   justify="left")
         self.lbl_ports.pack(anchor="w", padx=s(20), pady=(s(8), 0), fill="x")
 
+        self.btn_detect = RoundedButton(
+            self.bt_frame, text="Auto-detect printer",
+            command=self.detect_ports, bg=self.c["card"], fg=self.c["text"],
+            icon="🔍", height=34, radius=8, padx=12)
+        self.btn_detect.pack(anchor="w", padx=s(20), pady=(s(10), 0))
+
         self.btn_connect = RoundedButton(
             self.bt_frame, text="Connect Bluetooth",
             command=self.connect, bg=self.c["primary"], fg="#ffffff",
@@ -1005,6 +1011,51 @@ class ConnectionWindow(tk.Toplevel):
             self.lbl_ports.configure(
                 text=f"{device} selected. For wireless printing use the "
                      "Bluetooth SPP port, not CP2102.", fg=self.c["text_muted"])
+
+    def detect_ports(self):
+        if self.app.connection.is_connected():
+            return
+        self.btn_detect.set_disabled(True)
+        self.btn_connect.set_disabled(True)
+        self.lbl_ports.configure(
+            text="Scanning serial/Bluetooth ports for the ESP32...",
+            fg=self.c["warning"])
+
+        def work():
+            try:
+                found = self.app.connection.find_printer_ports()
+            except Exception:
+                found = []
+            self.app.ui_queue.append(("bt_found", found))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_ports_found(self, found):
+        self.btn_detect.set_disabled(False)
+        self.btn_connect.set_disabled(False)
+        if not found:
+            self.lbl_ports.configure(
+                text="No ESP32 answered. Pair it, create an Outgoing SPP "
+                     "port, then retry. PIN: 1234.", fg=self.c["danger"])
+            return
+        device, desc = found[0]
+        label = None
+        for text, dev in self._port_map.items():
+            if dev == device:
+                label = text
+                break
+        if label is None:
+            self.refresh_ports()
+            for text, dev in self._port_map.items():
+                if dev == device:
+                    label = text
+                    break
+        if label:
+            self.combo_ports.set(label)
+        self.lbl_ports.configure(
+            text=f"ESP32 found on {device}. Click Connect Bluetooth.",
+            fg=self.c["success"])
+        self._port_selected()
 
     def connect(self):
         if self.app.connection.is_connected():
@@ -3334,6 +3385,12 @@ class PrinterApp:
             elif msg[0] == "connection_lost":
                 self._log("Connection lost.")
                 self._update_connection_status()
+            elif msg[0] == "bt_found":
+                if self.connection_window is not None:
+                    try:
+                        self.connection_window.on_ports_found(msg[1])
+                    except Exception:
+                        pass
         self.root.after(100, self._poll_ui_queue)
 
     def _log(self, message):

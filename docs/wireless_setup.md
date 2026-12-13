@@ -120,6 +120,9 @@ You can also try the mDNS name `3dprinter.local` in the IP field.
    an **Outgoing** port for the device, or check Device Manager.
 5. In the app: **Home → Connection Setup → Bluetooth**.
 6. Select the new COM port, baud `115200`, click **Connect Bluetooth**.
+7. Not sure which COM port? Click **Auto-detect printer**. The app probes
+   the serial/Bluetooth ports with `M105` and selects the one that answers.
+   Pairing PIN is `1234`.
 
 The app console should show the ESP32 banner and `ok`.
 
@@ -198,6 +201,21 @@ was incomplete. The board has no valid firmware until a full upload succeeds.
 - The app now shows port descriptions and warns when you pick CP210x.
 - Pair the ESP32, then choose **Standard Serial over Bluetooth link (COMx)**.
 - Better: disconnect USB and use Wi-Fi.
+
+**Bluetooth pairs but the app says `did not reply` / `Connection lost`**
+1. Remove `3D_Printer_ESP32` in Windows Bluetooth settings.
+2. Pair again. If Windows asks for a PIN, use **1234**.
+3. Open **Control Panel → Devices and Printers → right-click ESP32 →
+   Properties → Services** and enable **Serial Port (SPP)**.
+4. Open **More Bluetooth options → COM Ports**. Use an **Outgoing** port,
+   and make sure it belongs to the ESP32 (not another headset/phone).
+5. In the app pick **COMx — Standard Serial over Bluetooth link**.
+6. If it still fails, set `ENABLE_WIFI 0` in `config.h`, re-upload, and test
+   Bluetooth alone. This isolates ESP32 Bluetooth/Wi-Fi radio coexistence.
+   If Bluetooth then works, use Wi-Fi for printing or keep Wi-Fi disabled.
+
+The app now opens the port and waits up to 2.5 s for an `ok` from `M105`.
+A dead SPP port is reported as a failure instead of a false "Connected".
 
 **`Wi-Fi connection failed`**
 - Confirm the PC is on `3DPrinter-ESP32` or the same router.
