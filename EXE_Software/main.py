@@ -32,23 +32,120 @@ def _enable_hidpi():
 _enable_hidpi()
 
 
-def _round_window_corners(root):
-    """Ask Windows 11 DWM for 8px rounded window corners."""
+def install_native_chrome(app):
+    """Borderless window that keeps native move, resize, Aero Snap and
+    Windows 11 Snap Layouts (via HTMAXBUTTON hit-testing)."""
     if sys.platform != "win32":
-        return
+        return False
+    root = app.root
+    user32 = ctypes.windll.user32
     try:
         root.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
-        if not hwnd:
-            hwnd = root.winfo_id()
-        pref = ctypes.c_int(2)  # DWMWCP_ROUND
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
-        border = ctypes.c_uint(0x00F0E4DB)  # COLORREF for a soft edge
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            hwnd, 34, ctypes.byref(border), ctypes.sizeof(border))
+        hwnd = user32.GetParent(root.winfo_id()) or root.winfo_id()
     except Exception:
-        pass
+        return False
+
+    GWL_STYLE = -16
+    GWLP_WNDPROC = -4
+    WS_CAPTION = 0x00C00000
+    WS_THICKFRAME = 0x00040000
+    WS_MINIMIZEBOX = 0x00020000
+    WS_MAXIMIZEBOX = 0x00010000
+    WS_SYSMENU = 0x00080000
+    SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x20
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN = 0x83, 0x84, 0xA1
+
+    user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                         ctypes.c_ssize_t]
+    user32.CallWindowProcW.restype = ctypes.c_ssize_t
+    user32.CallWindowProcW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_uint, ctypes.c_size_t,
+                                       ctypes.c_ssize_t]
+
+    try:
+        style = int(user32.GetWindowLongPtrW(hwnd, GWL_STYLE))
+        style = ((style & ~WS_CAPTION) | WS_THICKFRAME | WS_MINIMIZEBOX
+                 | WS_MAXIMIZEBOX | WS_SYSMENU)
+        user32.SetWindowLongPtrW(hwnd, GWL_STYLE, style)
+        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER
+                            | SWP_FRAMECHANGED)
+    except Exception:
+        return False
+
+    WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_void_p,
+                                ctypes.c_uint, ctypes.c_size_t,
+                                ctypes.c_ssize_t)
+
+    def inside(x, y, w, h, sx, sy):
+        return x <= sx < x + w and y <= sy < y + h
+
+    def hit_test(sx, sy):
+        rx, ry = root.winfo_rootx(), root.winfo_rooty()
+        ww, wh = root.winfo_width(), root.winfo_height()
+        b = s(6)
+        x, y = sx - rx, sy - ry
+        left, right = x < b, x >= ww - b
+        top, bottom = y < b, y >= wh - b
+        if top and left:
+            return 13
+        if top and right:
+            return 14
+        if bottom and left:
+            return 16
+        if bottom and right:
+            return 17
+        if left:
+            return 10
+        if right:
+            return 11
+        if top:
+            return 12
+        if bottom:
+            return 15
+        mb = app.title_bar.btn_maximize
+        if inside(mb.winfo_rootx(), mb.winfo_rooty(),
+                  mb.winfo_width(), mb.winfo_height(), sx, sy):
+            return 9  # HTMAXBUTTON -> Win11 snap flyout
+        for btn in (app.title_bar.btn_minimize, app.title_bar.btn_close):
+            if inside(btn.winfo_rootx(), btn.winfo_rooty(),
+                      btn.winfo_width(), btn.winfo_height(), sx, sy):
+                return 1  # HTCLIENT, let Tk handle the click
+        tb = app.title_bar
+        if inside(tb.winfo_rootx(), tb.winfo_rooty(),
+                  tb.winfo_width(), tb.winfo_height(), sx, sy):
+            return 2  # HTCAPTION -> native move / Aero Snap
+        return 1
+
+    @WNDPROC
+    def wndproc(h, msg, wp, lp):
+        try:
+            if msg == WM_NCCALCSIZE and wp:
+                return 0
+            if msg == WM_NCHITTEST:
+                sx = ctypes.c_short(lp & 0xFFFF).value
+                sy = ctypes.c_short((lp >> 16) & 0xFFFF).value
+                return hit_test(sx, sy)
+            if msg == WM_NCLBUTTONDOWN and wp == 9:
+                root.after(0, app.title_bar._toggle_maximize)
+                return 0
+        except Exception:
+            pass
+        return user32.CallWindowProcW(old_proc, h, msg, wp, lp)
+
+    old_proc = user32.SetWindowLongPtrW(
+        hwnd, GWLP_WNDPROC, ctypes.cast(wndproc, ctypes.c_void_p).value)
+    if not old_proc:
+        return False
+    app._native_proc = wndproc
+    app._native_old = old_proc
+    app._native_hwnd = hwnd
+    app.title_bar._native = True
+    root.bind("<Configure>", lambda e: app.title_bar._sync_maximized(),
+              add="+")
+    return True
 
 
 # Add local folder to path
@@ -70,6 +167,12 @@ try:
     MODERNGL_AVAILABLE = True
 except Exception:
     MODERNGL_AVAILABLE = False
+
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+    DND_AVAILABLE = True
+except Exception:
+    DND_AVAILABLE = False
 
 try:
     from stl import mesh
@@ -432,6 +535,11 @@ def hex_to_rgb(hex_color):
 def s(value):
     """Scale a 96-DPI design pixel value to the current display DPI."""
     return int(round(value * Design.SCALE))
+
+
+def resource_path(name):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
 
 
 def rounded_points(x1, y1, x2, y2, r=12):
@@ -837,8 +945,7 @@ class MeshViewer(tk.Frame):
         self.center = np.zeros(3, dtype=np.float32)
         self.radius = 1.0
 
-        self.yaw = -38.0
-        self.pitch = 24.0
+        self.rot = self._default_rot()
         self.zoom = 1.0
         self.pan = [0.0, 0.0]
         self.wireframe = False
@@ -1048,19 +1155,30 @@ class MeshViewer(tk.Frame):
         return reps[tv].astype(np.float32)
 
     def _reset_view(self):
-        self.yaw = -38.0
-        self.pitch = 24.0
+        self.rot = self._default_rot()
         self.zoom = 1.0
         self.pan = [0.0, 0.0]
 
+    @staticmethod
+    def _rot_x(degrees):
+        a = math.radians(degrees)
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[1, 0, 0], [0, c, -s], [0, s, c]],
+                        dtype=np.float32)
+
+    @staticmethod
+    def _rot_y(degrees):
+        a = math.radians(degrees)
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]],
+                        dtype=np.float32)
+
+    @classmethod
+    def _default_rot(cls):
+        return (cls._rot_x(24.0) @ cls._rot_y(-38.0)).astype(np.float32)
+
     def _rotation(self):
-        y = math.radians(self.yaw)
-        p = math.radians(self.pitch)
-        cy, sy = math.cos(y), math.sin(y)
-        cp, sp = math.cos(p), math.sin(p)
-        Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]], dtype=np.float32)
-        Rx = np.array([[1, 0, 0], [0, cp, -sp], [0, sp, cp]], dtype=np.float32)
-        return Rx @ Ry
+        return self.rot
 
     def _on_configure(self, event):
         if event.width > 4 and event.height > 4:
@@ -1080,8 +1198,10 @@ class MeshViewer(tk.Frame):
         dx = event.x - self._px
         dy = event.y - self._py
         self._px, self._py = event.x, event.y
-        self.yaw = (self.yaw + dx * 0.45) % 360
-        self.pitch = max(-89.0, min(89.0, self.pitch + dy * 0.4))
+        # Trackball-style: compose screen-space rotations so the model can
+        # tumble freely through 360 degrees in every direction.
+        delta = (self._rot_x(dy * 0.4) @ self._rot_y(dx * 0.45))
+        self.rot = (delta @ self.rot).astype(np.float32)
         self._interacting = True
         self._schedule_render(hq=False)
 
@@ -1120,7 +1240,7 @@ class MeshViewer(tk.Frame):
             self._spin_job = None
             return
         if not self._interacting:
-            self.yaw = (self.yaw + 1.4) % 360
+            self.rot = (self._rot_y(1.4) @ self.rot).astype(np.float32)
             self._schedule_render(hq=False)
         self._spin_job = self.after(40, self._spin_tick)
 
@@ -1593,7 +1713,7 @@ class CustomTitleBar(tk.Frame):
         self.app = app
         self.c = theme_getter
         self.pack(side="top", fill="x")
-        self.root.overrideredirect(True)
+        self._native = False
 
         self._drag_x = 0
         self._drag_y = 0
@@ -1644,50 +1764,44 @@ class CustomTitleBar(tk.Frame):
             widget.bind("<Button-1>", self._start_drag)
             widget.bind("<B1-Motion>", self._on_drag)
         for widget in (self, brand, text_frame):
-            widget.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
+            widget.bind("<Double-Button-1>", self._on_title_dbl)
+
+    def _on_title_dbl(self, event):
+        if not self._native:
+            self._toggle_maximize()
 
     def _start_drag(self, event):
+        if self._native:
+            return
         self._drag_x = event.x
         self._drag_y = event.y
 
     def _on_drag(self, event):
-        if self._maximized:
+        if self._native or self._maximized:
             return
         x = self.root.winfo_x() + (event.x - self._drag_x)
         y = self.root.winfo_y() + (event.y - self._drag_y)
         self.root.geometry(f"+{x}+{y}")
 
     def _minimize(self):
-        # An overrideredirect window cannot be iconified reliably; drop the
-        # custom frame for a moment so Windows can minimize it, then restore.
-        self.root.overrideredirect(False)
-        self.root.update_idletasks()
         self.root.iconify()
-        self.root.after(220, self._after_minimize)
-
-    def _after_minimize(self):
-        try:
-            normal = self.root.state() == "normal" and self.root.winfo_viewable()
-        except Exception:
-            normal = True
-        if normal:
-            self.root.overrideredirect(True)
-        else:
-            self.root.after(180, self._after_minimize)
 
     def _toggle_maximize(self):
-        if self._maximized:
-            if self._normal_geo:
-                self.root.geometry(self._normal_geo)
-            self._maximized = False
-            self.btn_maximize.set_maximized(False)
-            return
-        self._normal_geo = self.root.geometry()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        self._maximized = True
-        self.root.geometry(f"{sw}x{sh - s(48)}+0+0")
-        self.btn_maximize.set_maximized(True)
+        if self.root.state() == "zoomed":
+            self.root.state("normal")
+        else:
+            self.root.state("zoomed")
+        self._sync_maximized()
+
+    def _sync_maximized(self):
+        state = False
+        try:
+            state = self.root.state() == "zoomed"
+        except Exception:
+            pass
+        if state != self._maximized:
+            self._maximized = state
+            self.btn_maximize.set_maximized(state)
 
     def _on_close(self):
         self.app._disconnect()
@@ -1833,6 +1947,16 @@ class PrinterApp:
         self.root = root
         self.root.title("3D Printer Controller")
         try:
+            self.root.iconbitmap(default=resource_path("icon.ico"))
+        except Exception:
+            pass
+        try:
+            self._icon_photo = ImageTk.PhotoImage(
+                Image.open(resource_path("icon.png")))
+            self.root.iconphoto(True, self._icon_photo)
+        except Exception:
+            self._icon_photo = None
+        try:
             Design.SCALE = max(1.0, root.winfo_fpixels("1i") / 96.0)
         except Exception:
             Design.SCALE = 1.0
@@ -1843,7 +1967,8 @@ class PrinterApp:
         win_h = max(s(640), win_h)
         win_x = max(0, (sw - win_w) // 2)
         win_y = max(0, (sh - win_h) // 2 - s(10))
-        self.root.geometry(f"{win_w}x{win_h}+{win_x}+{win_y}")
+        self._start_geometry = f"{win_w}x{win_h}+{win_x}+{win_y}"
+        self.root.geometry(self._start_geometry)
         self.root.minsize(min(s(980), win_w), min(s(640), win_h))
 
         self.dark_mode = False
@@ -1899,8 +2024,25 @@ class PrinterApp:
         self.root.after(100, self._poll_ui_queue)
         self.root.bind("<Control-o>", lambda e: self._browse_unified())
         self.root.bind("<F5>", lambda e: self._refresh_ports())
+        self.root.after(160, self._install_native)
+
+    def _install_native(self):
+        if install_native_chrome(self):
+            try:
+                self.root.geometry(self._start_geometry)
+            except Exception:
+                pass
+        else:
+            try:
+                self.root.overrideredirect(True)
+            except Exception:
+                pass
 
     def _on_shell_configure(self, event):
+        try:
+            self.title_bar._sync_maximized()
+        except Exception:
+            pass
         self._redraw_shell(event.width, event.height)
 
     def _redraw_shell(self, w=None, h=None):
@@ -2168,7 +2310,8 @@ class PrinterApp:
         inner = tk.Frame(card, bg=self.c["surface"])
         inner.pack(fill="both", expand=True, padx=26, pady=24)
 
-        header = self._section(inner, "Upload File", "STL, OBJ, 3MF, G-code or images")
+        header = self._section(inner, "Upload File",
+                               "STL, OBJ, 3MF, G-code or images · drag & drop")
         header.pack(anchor="w", pady=(0, 22))
 
         btn_row = tk.Frame(inner, bg=self.c["surface"])
@@ -2207,6 +2350,13 @@ class PrinterApp:
         self.upload_preview_mode = "empty"
         self.canvas_image.bind("<Configure>", lambda e: self._draw_upload_box())
         self.canvas_image.after(80, self._draw_upload_box)
+        if DND_AVAILABLE:
+            for target in (self.canvas_image, self.tab_upload):
+                try:
+                    target.drop_target_register(DND_FILES)
+                    target.dnd_bind("<<Drop>>", self._on_drop)
+                except Exception:
+                    pass
 
         tk.Frame(inner, bg=self.c["border"], height=1).pack(fill="x", pady=(6, 20))
 
@@ -2260,8 +2410,10 @@ class PrinterApp:
 
         self.lbl_model_name = tk.Label(self.info_card, text="No model loaded",
                                        bg=self.c["card"], fg=self.c["text"],
-                                       font=("Segoe UI", 11, "bold"))
-        self.lbl_model_name.pack(anchor="w", padx=18, pady=(18, 8))
+                                       font=("Segoe UI", 11, "bold"),
+                                       justify="left", wraplength=s(200))
+        self.lbl_model_name.pack(anchor="w", padx=s(18), pady=(s(18), s(8)),
+                                 fill="x")
         self.lbl_model_dims = tk.Label(self.info_card, text="Size: -- × -- × -- mm",
                                        bg=self.c["card"], fg=self.c["text_soft"],
                                        font=Design.FONT_SMALL, justify="left",
@@ -2477,7 +2629,22 @@ class PrinterApp:
         )
         if not filepath:
             return
+        self._open_path(filepath)
 
+    def _on_drop(self, event):
+        try:
+            paths = self.root.tk.splitlist(event.data)
+        except Exception:
+            paths = [event.data]
+        for path in paths:
+            path = str(path).strip("{}")
+            if os.path.isfile(path):
+                self._open_path(path)
+                return
+
+    def _open_path(self, filepath):
+        if not filepath or not os.path.isfile(filepath):
+            return
         self.uploaded_file_path = filepath
         self.uploaded_file = os.path.basename(filepath)
         self.lbl_upload_file.configure(text=self.uploaded_file)
@@ -2899,7 +3066,10 @@ class PrinterApp:
 
 
 def main():
-    root = tk.Tk()
+    try:
+        root = TkinterDnD.Tk() if DND_AVAILABLE else tk.Tk()
+    except Exception:
+        root = tk.Tk()
     app = PrinterApp(root)
     root.protocol("WM_DELETE_WINDOW", lambda: (app._disconnect(), root.destroy()))
     root.mainloop()
