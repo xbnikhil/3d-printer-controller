@@ -172,10 +172,32 @@ output. It is a communication test, not a production printer controller.
 
 ## 9. Troubleshooting
 
+**Upload fails at random percent / `No more data to read`**
+- **Close the app first.** If it is connected to the CP2102 COM port it keeps
+  the port busy.
+- Arduino IDE → Tools:
+  - Upload Speed: **115200** (not 921600)
+  - Flash Size: **4MB**
+  - Partition Scheme: **Huge APP (3MB No OTA/1MB SPIFFS)**
+  - Erase All Flash Before Sketch Upload: **Enabled**
+- Hold the **BOOT** button, click Upload, release BOOT when `Connecting...`
+  changes to `Chip is ESP32`.
+- If it still fails: hold BOOT, tap EN/RST, release BOOT, then upload.
+- Try a different USB cable/port, directly on the PC (no hub).
+
+The boot log `invalid segment` / `No bootable app partition` means the upload
+was incomplete. The board has no valid firmware until a full upload succeeds.
+
 **No COM port after pairing**
 - Remove the device in Windows Bluetooth settings and pair again.
 - Open `More Bluetooth options → COM Ports`.
 - Try another USB cable (some cables are power-only).
+
+**Connected to COM17 but no response**
+- `COM17` is usually the **CP2102 USB flashing port**, not Bluetooth.
+- The app now shows port descriptions and warns when you pick CP210x.
+- Pair the ESP32, then choose **Standard Serial over Bluetooth link (COMx)**.
+- Better: disconnect USB and use Wi-Fi.
 
 **`Wi-Fi connection failed`**
 - Confirm the PC is on `3DPrinter-ESP32` or the same router.

@@ -773,6 +773,7 @@ class ConnectionWindow(tk.Toplevel):
         self.app = app
         self.c = app.c
         self.mode = "bluetooth"
+        self._port_map = {}
         self.title("Printer Connection")
         self.configure(bg=self.c["bg"])
         self.resizable(False, False)
@@ -855,9 +856,11 @@ class ConnectionWindow(tk.Toplevel):
         row.pack(fill="x", padx=s(20))
         tk.Label(row, text="COM Port", bg=self.c["surface"],
                  fg=self.c["text_soft"], font=Design.FONT_BODY).pack(side="left")
-        self.combo_ports = ttk.Combobox(row, width=17, state="readonly",
+        self.combo_ports = ttk.Combobox(row, width=28, state="readonly",
                                         font=Design.FONT_BODY)
         self.combo_ports.pack(side="left", padx=(s(10), s(10)))
+        self.combo_ports.bind("<<ComboboxSelected>>",
+                              lambda e: self._port_selected())
         self.btn_refresh = RoundedButton(
             row, text="Refresh", command=self.refresh_ports,
             bg=self.c["card"], fg=self.c["text"], height=34, radius=8,
@@ -874,8 +877,9 @@ class ConnectionWindow(tk.Toplevel):
 
         self.lbl_ports = tk.Label(self.bt_frame, text="", bg=self.c["surface"],
                                   fg=self.c["text_muted"],
-                                  font=Design.FONT_SMALL)
-        self.lbl_ports.pack(anchor="w", padx=s(20), pady=(s(8), 0))
+                                  font=Design.FONT_SMALL, wraplength=s(460),
+                                  justify="left")
+        self.lbl_ports.pack(anchor="w", padx=s(20), pady=(s(8), 0), fill="x")
 
         self.btn_connect = RoundedButton(
             self.bt_frame, text="Connect Bluetooth",
@@ -962,25 +966,53 @@ class ConnectionWindow(tk.Toplevel):
 
     def refresh_ports(self):
         details = self.app.connection.list_port_details()
-        devices = [d for d, _ in details]
-        self.combo_ports["values"] = devices
-        if devices:
-            self.combo_ports.set(devices[0])
-            self.lbl_ports.configure(
-                text=f"{len(devices)} serial port(s) found. "
-                     f"Pair the ESP32 first if it is missing.")
+        self._port_map = {}
+        labels = []
+        preferred = None
+        for device, desc in details:
+            desc = (desc or "Serial port").strip()
+            label = f"{device} — {desc[:45]}"
+            labels.append(label)
+            self._port_map[label] = device
+            if preferred is None and "bluetooth" in desc.lower():
+                preferred = label
+        self.combo_ports["values"] = labels
+        if labels:
+            self.combo_ports.set(preferred or labels[0])
         else:
             self.combo_ports.set("")
+        self._port_selected()
+
+    def _port_selected(self):
+        label = self.combo_ports.get().strip()
+        device = self._port_map.get(label, label)
+        low = label.lower()
+        if not label:
             self.lbl_ports.configure(
                 text="No serial ports. Pair “3D_Printer_ESP32” in Windows, "
-                     "then refresh.")
+                     "then refresh.", fg=self.c["text_muted"])
+        elif any(k in low for k in ("cp210", "silicon labs", "ch340",
+                                    "ftdi", "usb serial", "usb-serial")):
+            self.lbl_ports.configure(
+                text=f"{device} is the USB flashing port. Disconnect it in "
+                     "Arduino IDE and use the Bluetooth SPP port for wireless "
+                     "printing.", fg=self.c["warning"])
+        elif "bluetooth" in low:
+            self.lbl_ports.configure(
+                text=f"{device} looks like the Bluetooth SPP port.",
+                fg=self.c["success"])
+        else:
+            self.lbl_ports.configure(
+                text=f"{device} selected. For wireless printing use the "
+                     "Bluetooth SPP port, not CP2102.", fg=self.c["text_muted"])
 
     def connect(self):
         if self.app.connection.is_connected():
             self.app._disconnect()
             return
         if self.mode == "bluetooth":
-            port = self.combo_ports.get().strip()
+            label = self.combo_ports.get().strip()
+            port = self._port_map.get(label, label)
             if not port:
                 self.lbl_state.configure(text="●  Select a COM port",
                                          fg=self.c["danger"])
