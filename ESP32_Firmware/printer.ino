@@ -1,43 +1,36 @@
 /*
- * 3D Printer Firmware for ESP32 38-Pin Board
- * Connection: Bluetooth Serial (SPP) only
- * 
- * Pair with Windows PC -> appears as virtual COM port
- * EXE sends G-code -> ESP32 executes -> replies "ok"
+ * 3D Printer Controller - ESP32 firmware
+ * ---------------------------------------
+ * Works over three links at the same time:
+ *   1. Bluetooth Classic SPP  (pair with Windows -> virtual COM port)
+ *   2. Wi-Fi TCP server       (default port 8888)
+ *   3. USB serial             (115200 baud, for Serial Monitor/debug)
+ *
+ * The ESP32 waits for G-code lines terminated by \n or \r\n and answers "ok",
+ * just like a normal 3D printer. The status LED blinks while a client is
+ * connected.
+ *
+ * Board: "ESP32 Dev Module" (generic ESP32 + CP2102 DevKit).
+ * Required libraries: none beyond the ESP32 core (WiFi, BluetoothSerial,
+ * ESPmDNS are bundled with the ESP32 board package).
+ *
+ * See docs/wireless_setup.md for step-by-step instructions.
  */
 
-#include "BluetoothSerial.h"
-
-#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
-#error Bluetooth is not enabled! Please run `make menuconfig` to enable it
-#endif
+#include <WiFi.h>
+#include <BluetoothSerial.h>
+#include <ESPmDNS.h>
+#include "config.h"
 
 BluetoothSerial SerialBT;
+WiFiServer tcpServer(TCP_PORT);
+WiFiClient tcpClients[2];
 
-// ==================== CONFIGURATION ====================
-const char* BT_DEVICE_NAME = "3D_Printer_ESP32";
-const unsigned long BAUD_RATE = 115200;
+String btBuffer = "";
+String usbBuffer = "";
+String tcpBuffer[2];
 
-// Pin assignments (38-pin ESP32 Dev Kit)
-// Adjust these to match your actual printer wiring
-const int PIN_X_STEP = 18;
-const int PIN_X_DIR = 19;
-const int PIN_Y_STEP = 21;
-const int PIN_Y_DIR = 22;
-const int PIN_Z_STEP = 23;
-const int PIN_Z_DIR = 5;
-const int PIN_E_STEP = 13;   // Extruder step
-const int PIN_E_DIR = 12;    // Extruder dir
-const int PIN_X_ENDSTOP = 34;
-const int PIN_Y_ENDSTOP = 35;
-const int PIN_Z_ENDSTOP = 36;
-const int PIN_HEATER = 25;   // MOSFET gate for nozzle heater (via middleman)
-const int PIN_FAN = 26;      // Cooling fan
-const int PIN_THERMISTOR = 33; // Analog input for temperature
-
-// ==================== STATE ====================
-String inputString = "";
-bool stringComplete = false;
+// ==================== PRINTER STATE ====================
 float currentTemp = 25.0;
 float targetTemp = 0.0;
 float currentX = 0.0;
@@ -46,12 +39,55 @@ float currentZ = 0.0;
 bool heating = false;
 bool printing = false;
 
-// ==================== SETUP ====================
-void setup() {
-  // Start Bluetooth Serial
-  SerialBT.begin(BT_DEVICE_NAME);
+unsigned long lastLedBlink = 0;
+bool ledState = false;
+bool wifiIsAP = false;
+String wifiModeText = "off";
 
-  // Set pin modes
+// ==================== OUTPUT HELPERS ====================
+void sendLine(const String &line) {
+  Serial.println(line);
+  SerialBT.println(line);
+  for (int i = 0; i < 2; i++) {
+    if (tcpClients[i] && tcpClients[i].connected()) {
+      tcpClients[i].println(line);
+    }
+  }
+}
+
+int tcpClientCount() {
+  int n = 0;
+  for (int i = 0; i < 2; i++) {
+    if (tcpClients[i] && tcpClients[i].connected()) n++;
+  }
+  return n;
+}
+
+bool anyClientConnected() {
+  return SerialBT.hasClient() || tcpClientCount() > 0;
+}
+
+// ==================== LED ====================
+void setLed(bool on) {
+#if STATUS_LED_ACTIVE_HIGH
+  digitalWrite(STATUS_LED_PIN, on ? HIGH : LOW);
+#else
+  digitalWrite(STATUS_LED_PIN, on ? LOW : HIGH);
+#endif
+}
+
+void updateLed() {
+  // Fast blink while a client is connected, slow heartbeat otherwise.
+  unsigned long interval = anyClientConnected() ? 250 : 1500;
+  if (millis() - lastLedBlink >= interval) {
+    lastLedBlink = millis();
+    ledState = !ledState;
+    setLed(ledState);
+  }
+}
+
+// ==================== SETUP ====================
+void setupPins() {
   pinMode(PIN_X_STEP, OUTPUT);
   pinMode(PIN_X_DIR, OUTPUT);
   pinMode(PIN_Y_STEP, OUTPUT);
@@ -65,227 +101,268 @@ void setup() {
   pinMode(PIN_Z_ENDSTOP, INPUT_PULLUP);
   pinMode(PIN_HEATER, OUTPUT);
   pinMode(PIN_FAN, OUTPUT);
+  pinMode(STATUS_LED_PIN, OUTPUT);
 
-  // Default states
   digitalWrite(PIN_HEATER, LOW);
   digitalWrite(PIN_FAN, LOW);
-
-  // Reserve buffer
-  inputString.reserve(200);
-
-  // Send ready message
-  SerialBT.println("3D Printer Ready");
-  SerialBT.println("BT Device: " + String(BT_DEVICE_NAME));
-  SerialBT.println("ok");
+  setLed(false);
 }
 
-// ==================== LOOP ====================
-void loop() {
-  // Read Bluetooth data
+void setupWifi() {
+  if (strlen(WIFI_SSID) > 0) {
+    Serial.printf("Joining Wi-Fi: %s\n", WIFI_SSID);
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    unsigned long started = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - started < 15000) {
+      delay(250);
+      Serial.print(".");
+    }
+    Serial.println();
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiIsAP = false;
+      wifiModeText = "STA " + WiFi.localIP().toString();
+      Serial.print("Wi-Fi connected. IP: ");
+      Serial.println(WiFi.localIP());
+      return;
+    }
+    Serial.println("Router join failed, starting access point.");
+  }
+
+  wifiIsAP = true;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  wifiModeText = "AP " + WiFi.softAPIP().toString();
+  Serial.print("Access point: ");
+  Serial.print(AP_SSID);
+  Serial.print("  IP: ");
+  Serial.println(WiFi.softAPIP());
+}
+
+void setupMdns() {
+  if (MDNS.begin(MDNS_HOSTNAME)) {
+    MDNS.addService("3dprinter", "tcp", TCP_PORT);
+    Serial.println("mDNS: " + String(MDNS_HOSTNAME) + ".local");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  btBuffer.reserve(160);
+  usbBuffer.reserve(160);
+  setupPins();
+
+  SerialBT.begin(BT_DEVICE_NAME);
+  Serial.println("Bluetooth SPP started: " + String(BT_DEVICE_NAME));
+
+  setupWifi();
+  setupMdns();
+  tcpServer.begin();
+
+  delay(300);
+  sendLine(String("3D Printer Controller ESP32 v") + FW_VERSION);
+  sendLine(String("BT: ") + BT_DEVICE_NAME);
+  sendLine(String("WiFi: ") + wifiModeText + " port " + TCP_PORT);
+  if (wifiIsAP) {
+    sendLine(String("Join Wi-Fi: ") + AP_SSID + " / " + AP_PASSWORD);
+  }
+  sendLine("Ready");
+  sendLine("ok");
+}
+
+// ==================== INPUT ====================
+void handleLine(String line) {
+  line.trim();
+  if (line.length() == 0) return;
+  processCommand(line);
+}
+
+void readBt() {
   while (SerialBT.available()) {
-    char inChar = (char)SerialBT.read();
-    if (inChar == '\n' || inChar == '\r') {
-      if (inputString.length() > 0) {
-        stringComplete = true;
-      }
-    } else {
-      inputString += inChar;
-    }
-
-    if (stringComplete) {
-      processCommand(inputString);
-      inputString = "";
-      stringComplete = false;
+    char c = (char)SerialBT.read();
+    if (c == '\n' || c == '\r') {
+      handleLine(btBuffer);
+      btBuffer = "";
+    } else if (btBuffer.length() < 150) {
+      btBuffer += c;
     }
   }
-
-  // Simulate temperature reading (replace with real thermistor code)
-  readTemperature();
-
-  // Handle heater PWM
-  controlHeater();
-
-  // Small delay for stability
-  delay(10);
 }
 
-// ==================== COMMAND PROCESSING ====================
-void processCommand(String cmd) {
-  cmd.trim();
-  cmd.toUpperCase();
-
-  // Echo received command (debug)
-  SerialBT.print("Received: ");
-  SerialBT.println(cmd);
-
-  // Emergency stop
-  if (cmd.startsWith("M112")) {
-    emergencyStop();
-    SerialBT.println("ok");
-    return;
-  }
-
-  // Set temperature: M104 S200
-  if (cmd.startsWith("M104")) {
-    int sIndex = cmd.indexOf('S');
-    if (sIndex >= 0) {
-      targetTemp = cmd.substring(sIndex + 1).toFloat();
-      heating = true;
-      SerialBT.print("Heating to ");
-      SerialBT.print(targetTemp);
-      SerialBT.println(" C");
+void readUsb() {
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (c == '\n' || c == '\r') {
+      handleLine(usbBuffer);
+      usbBuffer = "";
+    } else if (usbBuffer.length() < 150) {
+      usbBuffer += c;
     }
-    SerialBT.println("ok");
-    return;
   }
+}
 
-  // Read temperature: M105
-  if (cmd.startsWith("M105")) {
-    SerialBT.print("ok T:");
-    SerialBT.print(currentTemp);
-    SerialBT.print(" /");
-    SerialBT.print(targetTemp);
-    SerialBT.println();
-    return;
-  }
-
-  // Get position: M114
-  if (cmd.startsWith("M114")) {
-    SerialBT.print("ok X:");
-    SerialBT.print(currentX);
-    SerialBT.print(" Y:");
-    SerialBT.print(currentY);
-    SerialBT.print(" Z:");
-    SerialBT.print(currentZ);
-    SerialBT.println();
-    return;
-  }
-
-  // Wait for temperature: M190 S200 (bed) or M109 S200 (nozzle)
-  if (cmd.startsWith("M109") || cmd.startsWith("M190")) {
-    int sIndex = cmd.indexOf('S');
-    if (sIndex >= 0) {
-      targetTemp = cmd.substring(sIndex + 1).toFloat();
-      heating = true;
-      // Wait until reached (simplified)
-      while (currentTemp < targetTemp - 5) {
-        readTemperature();
-        controlHeater();
-        delay(100);
+void readTcp() {
+  WiFiClient incoming = tcpServer.available();
+  if (incoming) {
+    bool placed = false;
+    for (int i = 0; i < 2; i++) {
+      if (!tcpClients[i] || !tcpClients[i].connected()) {
+        tcpClients[i] = incoming;
+        tcpClients[i].setNoDelay(true);
+        tcpBuffer[i] = "";
+        placed = true;
+        Serial.println("TCP client connected");
+        break;
       }
     }
-    SerialBT.println("ok");
-    return;
+    if (!placed) incoming.stop();
   }
 
-  // Fan control: M106 S255
-  if (cmd.startsWith("M106")) {
-    int sIndex = cmd.indexOf('S');
-    int fanSpeed = (sIndex >= 0) ? cmd.substring(sIndex + 1).toInt() : 255;
-    analogWrite(PIN_FAN, fanSpeed);
-    SerialBT.println("ok");
-    return;
+  for (int i = 0; i < 2; i++) {
+    if (!tcpClients[i]) continue;
+    while (tcpClients[i].available()) {
+      char c = (char)tcpClients[i].read();
+      if (c == '\n' || c == '\r') {
+        handleLine(tcpBuffer[i]);
+        tcpBuffer[i] = "";
+      } else if (tcpBuffer[i].length() < 150) {
+        tcpBuffer[i] += c;
+      }
+    }
+    if (!tcpClients[i].connected()) {
+      tcpClients[i].stop();
+    }
   }
-
-  // Fan off: M107
-  if (cmd.startsWith("M107")) {
-    analogWrite(PIN_FAN, 0);
-    SerialBT.println("ok");
-    return;
-  }
-
-  // Movement: G1 X10 Y20 Z0 F3000
-  if (cmd.startsWith("G1") || cmd.startsWith("G0")) {
-    parseMovement(cmd);
-    return;
-  }
-
-  // Home: G28
-  if (cmd.startsWith("G28")) {
-    doHome();
-    SerialBT.println("ok");
-    return;
-  }
-
-  // Extrude/retract: G1 E10 F300
-  // Handled in parseMovement for E axis
-
-  // Unknown command
-  SerialBT.println("ok");
 }
 
-// ==================== MOVEMENT ====================
-void parseMovement(String cmd) {
-  float newX = currentX;
-  float newY = currentY;
-  float newZ = currentZ;
-  float newE = 0.0;
-
-  // Parse X
-  int xIndex = cmd.indexOf('X');
-  if (xIndex >= 0) newX = getValueAfter(cmd, xIndex);
-
-  // Parse Y
-  int yIndex = cmd.indexOf('Y');
-  if (yIndex >= 0) newY = getValueAfter(cmd, yIndex);
-
-  // Parse Z
-  int zIndex = cmd.indexOf('Z');
-  if (zIndex >= 0) newZ = getValueAfter(cmd, zIndex);
-
-  // Parse E (extruder)
-  int eIndex = cmd.indexOf('E');
-  if (eIndex >= 0) newE = getValueAfter(cmd, eIndex);
-
-  // Move to position (simulated - replace with real stepper code)
-  moveTo(newX, newY, newZ, newE);
-
-  currentX = newX;
-  currentY = newY;
-  currentZ = newZ;
-
-  SerialBT.println("ok");
-}
-
-float getValueAfter(String cmd, int index) {
+// ==================== COMMANDS ====================
+float valueAfter(const String &cmd, char axis) {
+  int index = cmd.indexOf(axis);
+  if (index < 0) return NAN;
   String value = "";
   for (int i = index + 1; i < cmd.length(); i++) {
     char c = cmd.charAt(i);
-    if (c == ' ' || c == 'X' || c == 'Y' || c == 'Z' || c == 'E' || c == 'F') break;
+    if (c == ' ' || isAlpha(c)) break;
     value += c;
   }
   return value.toFloat();
 }
 
-void moveTo(float x, float y, float z, float e) {
-  // TODO: Replace with real stepper driver code (AccelStepper, etc.)
-  // This is a simulation for testing Bluetooth communication
-  SerialBT.print("Moving to X:");
-  SerialBT.print(x);
-  SerialBT.print(" Y:");
-  SerialBT.print(y);
-  SerialBT.print(" Z:");
-  SerialBT.print(z);
-  SerialBT.print(" E:");
-  SerialBT.println(e);
-  
-  delay(100); // Simulate move time
+void processCommand(String cmd) {
+  cmd.trim();
+  String up = cmd;
+  up.toUpperCase();
+
+  if (up.startsWith("M112")) {
+    emergencyStop();
+    sendLine("ok");
+    return;
+  }
+
+  if (up.startsWith("M104") || up.startsWith("M140")) {
+    int s = up.indexOf('S');
+    if (s >= 0) {
+      targetTemp = up.substring(s + 1).toFloat();
+      heating = targetTemp > 0;
+      sendLine(String("Target temperature: ") + targetTemp);
+    }
+    sendLine("ok");
+    return;
+  }
+
+  if (up.startsWith("M105")) {
+    sendLine("ok T:" + String(currentTemp, 1) + " /" +
+             String(targetTemp, 1) + " B:25.0 /0.0");
+    return;
+  }
+
+  if (up.startsWith("M109") || up.startsWith("M190")) {
+    int s = up.indexOf('S');
+    if (s >= 0) {
+      targetTemp = up.substring(s + 1).toFloat();
+      heating = targetTemp > 0;
+    }
+    // Do not block the G-code stream: the host only needs flow control.
+    sendLine("ok");
+    return;
+  }
+
+  if (up.startsWith("M106")) {
+    int s = up.indexOf('S');
+    int fanSpeed = (s >= 0) ? up.substring(s + 1).toInt() : 255;
+    analogWrite(PIN_FAN, constrain(fanSpeed, 0, 255));
+    sendLine("ok");
+    return;
+  }
+  if (up.startsWith("M107")) {
+    analogWrite(PIN_FAN, 0);
+    sendLine("ok");
+    return;
+  }
+
+  if (up.startsWith("M114")) {
+    sendLine("ok X:" + String(currentX, 2) + " Y:" + String(currentY, 2) +
+             " Z:" + String(currentZ, 2));
+    return;
+  }
+
+  if (up.startsWith("M115")) {
+    sendLine(String("FIRMWARE_NAME:3DPrinterController ESP32:") + FW_VERSION);
+    sendLine(String("WIFI:") + wifiModeText);
+    sendLine("ok");
+    return;
+  }
+
+  if (up.startsWith("M84")) {
+    digitalWrite(PIN_X_STEP, LOW);
+    digitalWrite(PIN_Y_STEP, LOW);
+    digitalWrite(PIN_Z_STEP, LOW);
+    digitalWrite(PIN_E_STEP, LOW);
+    sendLine("ok");
+    return;
+  }
+
+  if (up.startsWith("G28")) {
+    doHome();
+    sendLine("ok");
+    return;
+  }
+
+  if (up.startsWith("G0") || up.startsWith("G1")) {
+    parseMovement(up);
+    sendLine("ok");
+    return;
+  }
+
+  // G21 / G90 / M82 / M83 / comments and unknown commands are accepted.
+  sendLine("ok");
+}
+
+// ==================== MOVEMENT ====================
+void parseMovement(const String &cmd) {
+  float v;
+  v = valueAfter(cmd, 'X'); if (!isnan(v)) currentX = v;
+  v = valueAfter(cmd, 'Y'); if (!isnan(v)) currentY = v;
+  v = valueAfter(cmd, 'Z'); if (!isnan(v)) currentZ = v;
+  // E is accepted but this firmware only simulates extrusion.
+  // Replace moveTo() with real stepper driver code for a real printer.
+  moveTo(currentX, currentY, currentZ);
+}
+
+void moveTo(float x, float y, float z) {
+  // Simulation. Real hardware: pulse STEP pins with AccelStepper/FastAccelStepper.
+  (void)x; (void)y; (void)z;
 }
 
 void doHome() {
-  // TODO: Replace with real homing using endstops
-  SerialBT.println("Homing...");
-  delay(500);
   currentX = 0;
   currentY = 0;
   currentZ = 0;
-  SerialBT.println("Homed ok");
 }
 
 // ==================== TEMPERATURE ====================
 void readTemperature() {
-  // TODO: Replace with real thermistor reading (analogRead + lookup table)
-  // For now, simulate temperature rising toward target
   if (heating && currentTemp < targetTemp) {
     currentTemp += 0.5;
     if (currentTemp > targetTemp) currentTemp = targetTemp;
@@ -296,22 +373,32 @@ void readTemperature() {
 }
 
 void controlHeater() {
-  if (heating && currentTemp < targetTemp) {
-    digitalWrite(PIN_HEATER, HIGH);
-  } else {
-    digitalWrite(PIN_HEATER, LOW);
-  }
+  // Simulation only. Real hardware must use PID + thermistor safety checks.
+  digitalWrite(PIN_HEATER, (heating && currentTemp < targetTemp) ? HIGH : LOW);
 }
 
-// ==================== EMERGENCY STOP ====================
 void emergencyStop() {
   heating = false;
   printing = false;
+  targetTemp = 0;
   digitalWrite(PIN_HEATER, LOW);
   digitalWrite(PIN_FAN, LOW);
   digitalWrite(PIN_X_STEP, LOW);
   digitalWrite(PIN_Y_STEP, LOW);
   digitalWrite(PIN_Z_STEP, LOW);
   digitalWrite(PIN_E_STEP, LOW);
-  SerialBT.println("EMERGENCY STOP ACTIVATED");
+  sendLine("EMERGENCY STOP ACTIVATED");
+}
+
+// ==================== LOOP ====================
+void loop() {
+  readBt();
+  readUsb();
+  readTcp();
+
+  readTemperature();
+  controlHeater();
+  updateLed();
+
+  delay(2);
 }

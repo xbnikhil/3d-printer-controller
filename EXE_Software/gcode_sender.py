@@ -1,6 +1,6 @@
 """
-G-Code sender: streams a .gcode file line-by-line to the printer over Bluetooth.
-Waits for 'ok' after each line (flow control).
+G-Code sender: streams a .gcode file line-by-line to the printer over
+Bluetooth or Wi-Fi. Waits for 'ok' after each line (flow control).
 """
 
 import time

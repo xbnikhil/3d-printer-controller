@@ -23,35 +23,41 @@ Every push to `main` automatically builds a fresh EXE via GitHub Actions and pub
 - **Drag & drop** — drop an STL / OBJ / 3MF / G-code file straight onto the window
 - **Dense mesh support** — full detail on GPU; vertex-clustered fallback for machines without OpenGL
 - **Upload & slice** STL, OBJ and 3MF models, including multi-part 3MF project files
-- **Bluetooth SPP printing** with live console, progress, pause / resume / stop
+- **Bluetooth SPP or Wi-Fi TCP printing** with live console, progress, pause / resume / stop
 - **Standalone EXE** — download and run, no Python install required
 
 ## How It Works
 
 ```
-[ EXE on PC ] 
-   |  (paired, virtual COM port via Bluetooth SPP)
+[ EXE on PC ]
+   |  Bluetooth SPP (virtual COM port)  or  Wi-Fi TCP (:8888)
    v
 [ ESP32 38-pin board ]  <==>  [ 3D Printer hardware ]
-      Bluetooth RX/TX           Stepper motors, Heater, Endstops
+      Bluetooth / Wi-Fi           Stepper motors, Heater, Endstops
 ```
 
-The ESP32 creates a Bluetooth Serial connection. After pairing with Windows, it appears as a COM port (e.g., `COM5`). The EXE opens that COM port and sends G-code commands just like a USB connection.
+The ESP32 runs both a Bluetooth SPP server and a Wi-Fi TCP server. Pair it
+(Bluetooth) or join its access point (Wi-Fi), then the EXE sends G-code over
+either link just like a USB connection. The USB cable is only for flashing and
+the Serial Monitor.
 
 ## Project Structure
 
 ```
 Project 3D/
 ├── ESP32_Firmware/
-│   └── printer.ino          # Arduino sketch for ESP32 Bluetooth Serial
+│   ├── printer.ino          # ESP32 firmware: Bluetooth SPP + Wi-Fi TCP + USB
+│   └── config.h             # Wi-Fi / AP / pins / LED configuration
 ├── EXE_Software/
 │   ├── main.py              # GUI entry point
-│   ├── connection.py        # Bluetooth serial connection handler
+│   ├── connection.py        # Bluetooth serial + Wi-Fi TCP connection handler
 │   ├── gcode_sender.py      # Streams G-code to the printer
+│   ├── icon.ico / icon.png  # App icon
 │   └── requirements.txt     # Python dependencies
 ├── build/                   # Compiled EXE output
 ├── docs/
-│   └── connection_guide.md  # Step-by-step Bluetooth pairing guide
+│   ├── connection_guide.md  # Bluetooth pairing basics
+│   └── wireless_setup.md    # ESP32 Bluetooth / Wi-Fi setup guide (start here)
 └── README.md
 ```
 
@@ -70,30 +76,31 @@ Project 3D/
 
 ## Quick Start
 
+> **Full wireless guide:** [docs/wireless_setup.md](docs/wireless_setup.md) — ESP32 flashing, Wi-Fi AP, router mode, Bluetooth pairing, troubleshooting.
+
 ### 1. Flash ESP32 Firmware
-1. Open `ESP32_Firmware/printer.ino` in Arduino IDE
-2. Select your ESP32 board and COM port
-3. Upload the sketch
+1. Copy `ESP32_Firmware/printer.ino` and `ESP32_Firmware/config.h` into one Arduino sketch folder.
+2. Install the **esp32** board package in Arduino IDE.
+3. Select board **ESP32 Dev Module** and the CP2102 COM port.
+4. Upload. Open Serial Monitor at `115200`.
+5. Default Wi-Fi AP: `3DPrinter-ESP32` / `print12345`, IP `192.168.4.1`, TCP `8888`.
+   Bluetooth name: `3D_Printer_ESP32`.
 
-### 2. Pair ESP32 with Windows
-1. Turn on the ESP32
-2. Go to Windows Settings → Bluetooth & devices → Add device
-3. Select `3D_Printer_ESP32` from the list
-4. Pair it
-5. Note the COM port assigned (e.g., `COM5`) in Device Manager
-
-### 3. Run the EXE
-1. Install Python dependencies: `pip install -r EXE_Software/requirements.txt`
+### 2. Connect the app
+1. Install dependencies: `pip install -r EXE_Software/requirements.txt`
 2. Run: `python EXE_Software/main.py`
-3. Select the Bluetooth COM port and click Connect
-4. Upload an STL / OBJ / 3MF model (or a `.gcode` file), preview it, then slice and print
+3. **Home → Connection Setup**.
+4. Choose **Wi-Fi** (`192.168.4.1:8888`) or **Bluetooth** (paired COM port).
+5. Click Connect. Status turns green and the ESP32 LED fast-blinks.
+6. Upload an STL / OBJ / 3MF model (or `.gcode`), preview, slice and print.
 
-### 4. Build Standalone EXE
+> USB (CP2102) is only for flashing and Serial Monitor. Printing uses Bluetooth or Wi-Fi.
+
+### 3. Build Standalone EXE
 ```bash
 cd EXE_Software
-pyinstaller --onefile --windowed main.py
+pyinstaller --onefile --windowed --name "3DPrinterController" --icon icon.ico --version-file version_info.txt --add-data "icon.ico;." --add-data "icon.png;." --collect-all moderngl --collect-all glcontext --collect-all tkinterdnd2 main.py
 ```
-The output EXE will be in `build/dist/main.exe`
 
 ## ⚠️ Safety Warnings
 

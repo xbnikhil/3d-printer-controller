@@ -2,6 +2,10 @@
 
 Step-by-step instructions to pair the ESP32 38-pin board with Windows and connect the EXE.
 
+> The new firmware supports **both Bluetooth and Wi-Fi**. See
+> [wireless_setup.md](wireless_setup.md) for the complete, current guide.
+> When flashing, copy both `printer.ino` and `config.h`.
+
 ## Step 1: Flash the ESP32 Firmware
 
 1. Install [Arduino IDE](https://www.arduino.cc/en/software)

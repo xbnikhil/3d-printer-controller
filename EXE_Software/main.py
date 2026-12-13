@@ -151,7 +151,7 @@ def install_native_chrome(app):
 # Add local folder to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from connection import BluetoothPrinterConnection
+from connection import PrinterConnection
 from gcode_sender import GCodeSender
 
 # Keep native math libraries from reserving large per-thread buffers.
@@ -762,6 +762,288 @@ class StatusPill(tk.Canvas):
                          fill=self._dot_color, outline=self._dot_color)
         self.create_text(x + r + s(7), cy, text=self._text,
                          anchor="w", font=self._font, fill=self._fg)
+
+
+# ======================================================================
+# Connection window (Bluetooth / Wi-Fi)
+# ======================================================================
+class ConnectionWindow(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.c = app.c
+        self.mode = "bluetooth"
+        self.title("Printer Connection")
+        self.configure(bg=self.c["bg"])
+        self.resizable(False, False)
+        try:
+            self.transient(app.root)
+        except Exception:
+            pass
+        try:
+            self.iconbitmap(default=resource_path("icon.ico"))
+        except Exception:
+            pass
+        w, h = s(560), s(540)
+        self._center(w, h)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self._build()
+        self.refresh_ports()
+        self.sync_status()
+
+    def _center(self, w, h):
+        try:
+            x = self.app.root.winfo_rootx() + (self.app.root.winfo_width() - w) // 2
+            y = self.app.root.winfo_rooty() + (self.app.root.winfo_height() - h) // 2
+        except Exception:
+            x = y = 100
+        self.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+
+    def _entry(self, parent, width=18):
+        e = tk.Entry(parent, width=width, font=Design.FONT_BODY,
+                     bg=self.c["card"], fg=self.c["text"],
+                     insertbackground=self.c["text"], relief="flat", bd=0,
+                     highlightthickness=1,
+                     highlightbackground=self.c["border"],
+                     highlightcolor=self.c["primary"])
+        return e
+
+    def _build(self):
+        outer = tk.Frame(self, bg=self.c["bg"])
+        outer.pack(fill="both", expand=True, padx=s(20), pady=s(18))
+
+        tk.Label(outer, text="Connect to printer", bg=self.c["bg"],
+                 fg=self.c["text"], font=("Segoe UI", 16, "bold")).pack(anchor="w")
+        tk.Label(outer,
+                 text="Bluetooth Classic SPP or Wi-Fi TCP. USB is only for flashing.",
+                 bg=self.c["bg"], fg=self.c["text_muted"],
+                 font=Design.FONT_SMALL).pack(anchor="w", pady=(s(2), s(16)))
+
+        tabs = tk.Frame(outer, bg=self.c["bg"])
+        tabs.pack(anchor="w", pady=(0, s(14)))
+        self.btn_bt = RoundedButton(
+            tabs, text="Bluetooth", command=lambda: self._switch("bluetooth"),
+            bg=self.c["primary"], fg="#ffffff", icon="🔵",
+            height=38, radius=8, padx=18)
+        self.btn_bt.pack(side="left", padx=(0, s(8)))
+        self.btn_wifi = RoundedButton(
+            tabs, text="Wi-Fi", command=lambda: self._switch("wifi"),
+            bg=self.c["surface"], fg=self.c["text_soft"], icon="📶",
+            height=38, radius=8, padx=18,
+            outline=self.c["border_light"], hover_bg=self.c["card"])
+        self.btn_wifi.pack(side="left")
+
+        body = tk.Frame(outer, bg=self.c["surface"],
+                        highlightbackground=self.c["border"],
+                        highlightthickness=1, bd=0)
+        body.pack(fill="both", expand=True)
+        self.body = body
+
+        # Bluetooth panel
+        self.bt_frame = tk.Frame(body, bg=self.c["surface"])
+        tk.Label(self.bt_frame, text="Bluetooth (SPP)", bg=self.c["surface"],
+                 fg=self.c["text"], font=("Segoe UI", 12, "bold")).pack(
+                     anchor="w", padx=s(20), pady=(s(18), s(2)))
+        tk.Label(self.bt_frame,
+                 text="Pair “3D_Printer_ESP32” in Windows, then choose the "
+                      "Bluetooth SPP COM port. The CP2102 USB port is only for flashing.",
+                 bg=self.c["surface"], fg=self.c["text_muted"],
+                 font=Design.FONT_SMALL, wraplength=s(460),
+                 justify="left").pack(anchor="w", padx=s(20), pady=(0, s(12)))
+
+        row = tk.Frame(self.bt_frame, bg=self.c["surface"])
+        row.pack(fill="x", padx=s(20))
+        tk.Label(row, text="COM Port", bg=self.c["surface"],
+                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(side="left")
+        self.combo_ports = ttk.Combobox(row, width=17, state="readonly",
+                                        font=Design.FONT_BODY)
+        self.combo_ports.pack(side="left", padx=(s(10), s(10)))
+        self.btn_refresh = RoundedButton(
+            row, text="Refresh", command=self.refresh_ports,
+            bg=self.c["card"], fg=self.c["text"], height=34, radius=8,
+            padx=12)
+        self.btn_refresh.pack(side="left")
+
+        row2 = tk.Frame(self.bt_frame, bg=self.c["surface"])
+        row2.pack(fill="x", padx=s(20), pady=(s(12), 0))
+        tk.Label(row2, text="Baud rate", bg=self.c["surface"],
+                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(side="left")
+        self.entry_baud = self._entry(row2, width=10)
+        self.entry_baud.insert(0, "115200")
+        self.entry_baud.pack(side="left", padx=(s(10), 0))
+
+        self.lbl_ports = tk.Label(self.bt_frame, text="", bg=self.c["surface"],
+                                  fg=self.c["text_muted"],
+                                  font=Design.FONT_SMALL)
+        self.lbl_ports.pack(anchor="w", padx=s(20), pady=(s(8), 0))
+
+        self.btn_connect = RoundedButton(
+            self.bt_frame, text="Connect Bluetooth",
+            command=self.connect, bg=self.c["primary"], fg="#ffffff",
+            icon="🔌", height=42, radius=8, padx=18)
+        self.btn_connect.pack(anchor="w", padx=s(20), pady=(s(16), s(18)))
+
+        # Wi-Fi panel
+        self.wifi_frame = tk.Frame(body, bg=self.c["surface"])
+        tk.Label(self.wifi_frame, text="Wi-Fi (TCP)", bg=self.c["surface"],
+                 fg=self.c["text"], font=("Segoe UI", 12, "bold")).pack(
+                     anchor="w", padx=s(20), pady=(s(18), s(2)))
+        tk.Label(self.wifi_frame,
+                 text="Join the ESP32 access point “3DPrinter-ESP32” "
+                      "(password print12345), or use its router IP.",
+                 bg=self.c["surface"], fg=self.c["text_muted"],
+                 font=Design.FONT_SMALL, wraplength=s(460),
+                 justify="left").pack(anchor="w", padx=s(20), pady=(0, s(12)))
+
+        host_row = tk.Frame(self.wifi_frame, bg=self.c["surface"])
+        host_row.pack(fill="x", padx=s(20))
+        tk.Label(host_row, text="ESP32 IP", bg=self.c["surface"],
+                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(side="left")
+        self.entry_host = self._entry(host_row, width=18)
+        self.entry_host.insert(0, "192.168.4.1")
+        self.entry_host.pack(side="left", padx=(s(12), s(10)))
+        tk.Label(host_row, text="Port", bg=self.c["surface"],
+                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(side="left")
+        self.entry_tcp_port = self._entry(host_row, width=7)
+        self.entry_tcp_port.insert(0, "8888")
+        self.entry_tcp_port.pack(side="left", padx=(s(8), 0))
+
+        tk.Label(self.wifi_frame,
+                 text="Access point IP is usually 192.168.4.1. In station mode "
+                      "the IP is printed in the Arduino Serial Monitor.",
+                 bg=self.c["surface"], fg=self.c["text_muted"],
+                 font=Design.FONT_SMALL, wraplength=s(460),
+                 justify="left").pack(anchor="w", padx=s(20), pady=(s(10), 0))
+
+        self.btn_connect_wifi = RoundedButton(
+            self.wifi_frame, text="Connect Wi-Fi",
+            command=self.connect, bg=self.c["primary"], fg="#ffffff",
+            icon="📶", height=42, radius=8, padx=18)
+        self.btn_connect_wifi.pack(anchor="w", padx=s(20), pady=(s(16), s(18)))
+
+        # Shared status
+        status = tk.Frame(outer, bg=self.c["card"],
+                          highlightbackground=self.c["border"],
+                          highlightthickness=1, bd=0)
+        status.pack(fill="x", pady=(s(14), s(10)))
+        self.lbl_state = tk.Label(status, text="●  Disconnected",
+                                  bg=self.c["card"], fg=self.c["danger"],
+                                  font=("Segoe UI", 10, "bold"))
+        self.lbl_state.pack(side="left", padx=s(14), pady=s(10))
+
+        RoundedButton(outer, text="Close", command=self.close,
+                      bg=self.c["card"], fg=self.c["text"], height=38,
+                      radius=8, padx=22).pack(anchor="e")
+
+        self._switch("bluetooth")
+
+    def _switch(self, mode):
+        self.mode = mode
+        if mode == "bluetooth":
+            self.wifi_frame.pack_forget()
+            self.bt_frame.pack(fill="both", expand=True)
+            self.btn_bt.configure(bg=self.c["primary"], fg="#ffffff",
+                                  outline=self.c["primary"],
+                                  hover_bg=self.c["primary_hover"])
+            self.btn_wifi.configure(bg=self.c["surface"],
+                                    fg=self.c["text_soft"],
+                                    outline=self.c["border_light"],
+                                    hover_bg=self.c["card"])
+        else:
+            self.bt_frame.pack_forget()
+            self.wifi_frame.pack(fill="both", expand=True)
+            self.btn_wifi.configure(bg=self.c["primary"], fg="#ffffff",
+                                    outline=self.c["primary"],
+                                    hover_bg=self.c["primary_hover"])
+            self.btn_bt.configure(bg=self.c["surface"],
+                                  fg=self.c["text_soft"],
+                                  outline=self.c["border_light"],
+                                  hover_bg=self.c["card"])
+
+    def refresh_ports(self):
+        details = self.app.connection.list_port_details()
+        devices = [d for d, _ in details]
+        self.combo_ports["values"] = devices
+        if devices:
+            self.combo_ports.set(devices[0])
+            self.lbl_ports.configure(
+                text=f"{len(devices)} serial port(s) found. "
+                     f"Pair the ESP32 first if it is missing.")
+        else:
+            self.combo_ports.set("")
+            self.lbl_ports.configure(
+                text="No serial ports. Pair “3D_Printer_ESP32” in Windows, "
+                     "then refresh.")
+
+    def connect(self):
+        if self.app.connection.is_connected():
+            self.app._disconnect()
+            return
+        if self.mode == "bluetooth":
+            port = self.combo_ports.get().strip()
+            if not port:
+                self.lbl_state.configure(text="●  Select a COM port",
+                                         fg=self.c["danger"])
+                return
+            try:
+                baud = int(self.entry_baud.get().strip())
+            except ValueError:
+                self.lbl_state.configure(text="●  Invalid baud rate",
+                                         fg=self.c["danger"])
+                return
+            self.set_busy(True)
+            self.app.connect_bluetooth(port, baud)
+        else:
+            host = self.entry_host.get().strip()
+            try:
+                port = int(self.entry_tcp_port.get().strip())
+            except ValueError:
+                self.lbl_state.configure(text="●  Invalid TCP port",
+                                         fg=self.c["danger"])
+                return
+            self.set_busy(True)
+            self.app.connect_wifi(host, port)
+
+    def set_busy(self, busy):
+        for btn in (self.btn_connect, self.btn_connect_wifi):
+            btn.set_disabled(busy)
+        if busy:
+            self.lbl_state.configure(text="●  Connecting...",
+                                     fg=self.c["warning"])
+
+    def sync_status(self):
+        conn = self.app.connection
+        if conn.is_connected():
+            transport = "Bluetooth" if conn.transport == "bluetooth" else "Wi-Fi"
+            self.lbl_state.configure(
+                text=f"●  Connected · {transport} · {conn.port}",
+                fg=self.c["success"])
+            self.btn_connect.configure(text="Disconnect", bg=self.c["danger"])
+            self.btn_connect_wifi.configure(text="Disconnect",
+                                            bg=self.c["danger"])
+        else:
+            self.lbl_state.configure(text="●  Disconnected",
+                                     fg=self.c["danger"])
+            self.btn_connect.configure(text="Connect Bluetooth",
+                                       bg=self.c["primary"])
+            self.btn_connect_wifi.configure(text="Connect Wi-Fi",
+                                            bg=self.c["primary"])
+        self.set_busy(False)
+
+    def on_result(self, success, message):
+        self.set_busy(False)
+        if success:
+            self.sync_status()
+        else:
+            self.lbl_state.configure(text=f"●  {message}",
+                                     fg=self.c["danger"])
+
+    def close(self):
+        try:
+            self.app.connection_window = None
+            self.destroy()
+        except Exception:
+            pass
 
 
 # ======================================================================
@@ -1990,13 +2272,15 @@ class PrinterApp:
             s(8), s(8), window=self.content, anchor="nw")
         self.shell.bind("<Configure>", self._on_shell_configure)
 
-        self.connection = BluetoothPrinterConnection()
+        self.connection = PrinterConnection()
+        self.connection_window = None
         self.sender = GCodeSender(
             connection=self.connection,
             on_progress=self._on_progress,
             on_log=self._log,
         )
         self.connection.on_response_callback = self._on_response_received
+        self.connection.on_disconnect_callback = self._on_connection_lost
 
         self.slicer = BuiltInSlicer(
             on_progress=self._on_slice_progress,
@@ -2160,7 +2444,7 @@ class PrinterApp:
 
         # right side status badge
         self.tab_hint = StatusPill(
-            self.tab_bar, "ESP32 · Bluetooth SPP",
+            self.tab_bar, "ESP32 · Bluetooth / Wi-Fi",
             bg=self.c["card"], fg=self.c["text_soft"],
             dot_color=self.c["primary"], border=self.c["border"])
         self.tab_hint.pack(side="right", padx=s(24))
@@ -2234,53 +2518,48 @@ class PrinterApp:
         inner = tk.Frame(card, bg=self.c["surface"])
         inner.pack(fill="both", expand=True, padx=28, pady=24)
 
-        header = self._section(inner, "Bluetooth Connection", "Pair your ESP32 and start printing")
-        header.pack(anchor="w", pady=(0, 26))
+        header = self._section(inner, "Printer Connection",
+                               "Bluetooth or Wi-Fi · ESP32")
+        header.pack(anchor="w", pady=(0, s(22)))
 
-        row1 = tk.Frame(inner, bg=self.c["surface"])
-        row1.pack(fill="x", pady=(0, 12))
-        tk.Label(row1, text="COM Port", bg=self.c["surface"],
-                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(side="left", padx=(0, 12))
-        self.combo_ports = ttk.Combobox(row1, width=18, state="readonly", font=Design.FONT_BODY)
-        self.combo_ports.pack(side="left", padx=(0, 24))
-        tk.Label(row1, text="Baud", bg=self.c["surface"],
-                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(side="left", padx=(0, 12))
-        self.entry_baud = tk.Entry(row1, width=9, font=Design.FONT_BODY,
-                                   bg=self.c["card"], fg=self.c["text"],
-                                   insertbackground=self.c["text"],
-                                   relief="flat", bd=0, highlightthickness=1,
-                                   highlightbackground=self.c["border"],
-                                   highlightcolor=self.c["primary"])
-        self.entry_baud.insert(0, "115200")
-        self.entry_baud.pack(side="left")
-
-        row2 = tk.Frame(inner, bg=self.c["surface"])
-        row2.pack(fill="x", pady=26)
-        self.btn_refresh = RoundedButton(row2, text="Refresh Ports",
-                                         command=self._refresh_ports,
-                                         bg=self.c["card"], fg=self.c["text"],
-                                         icon="↻", height=42, radius=8)
-        self.btn_refresh.pack(side="left", padx=(0, 12))
-        self.btn_connect = RoundedButton(row2, text="Connect",
-                                         command=self._toggle_connect,
-                                         bg=self.c["primary"], fg="#ffffff",
-                                         icon="🔌", height=42, radius=8)
-        self.btn_connect.pack(side="left")
-        self.spinner = Spinner(row2, color=self.c["success"], bg=self.c["surface"])
-        self.spinner.pack(side="left", padx=14)
-        self.spinner.stop()
-
-        status_frame = tk.Frame(inner, bg=self.c["card"], height=s(44))
-        status_frame.pack(fill="x", pady=(0, 10))
+        status_frame = tk.Frame(inner, bg=self.c["card"], height=s(52),
+                                highlightbackground=self.c["border"],
+                                highlightthickness=1, bd=0)
+        status_frame.pack(fill="x", pady=(0, s(14)))
         status_frame.pack_propagate(False)
         self.lbl_status = tk.Label(status_frame, text="●  Disconnected",
                                    bg=self.c["card"], fg=self.c["danger"],
                                    font=("Segoe UI", 10, "bold"))
-        self.lbl_status.pack(side="left", padx=16)
-        self.lbl_stats = tk.Label(status_frame, text="Available ports: scanning...",
+        self.lbl_status.pack(side="left", padx=s(16))
+        self.lbl_stats = tk.Label(status_frame,
+                                  text="No connection yet",
                                   bg=self.c["card"], fg=self.c["text_muted"],
                                   font=Design.FONT_SMALL)
-        self.lbl_stats.pack(side="right", padx=16)
+        self.lbl_stats.pack(side="right", padx=s(16))
+
+        row2 = tk.Frame(inner, bg=self.c["surface"])
+        row2.pack(fill="x", pady=(0, s(12)))
+        self.btn_open_connection = RoundedButton(
+            row2, text="Connection Setup", command=self._open_connection_window,
+            bg=self.c["primary"], fg="#ffffff", icon="🔌",
+            height=44, radius=8)
+        self.btn_open_connection.pack(side="left", padx=(0, s(12)))
+        self.btn_disconnect = RoundedButton(
+            row2, text="Disconnect", command=self._disconnect,
+            bg=self.c["danger"], fg="#ffffff", icon="⏻",
+            height=44, radius=8, state="disabled")
+        self.btn_disconnect.pack(side="left", padx=(0, s(14)))
+        self.spinner = Spinner(row2, color=self.c["success"],
+                               bg=self.c["surface"])
+        self.spinner.pack(side="left", padx=s(6))
+        self.spinner.stop()
+
+        tk.Label(inner,
+                 text="The USB cable only flashes the ESP32. For printing, pair "
+                      "Bluetooth or join the ESP32 Wi-Fi access point.",
+                 bg=self.c["surface"], fg=self.c["text_muted"],
+                 font=Design.FONT_SMALL, wraplength=s(760),
+                 justify="left").pack(anchor="w", pady=(0, s(4)))
 
         console_head = tk.Frame(inner, bg=self.c["surface"])
         console_head.pack(fill="x", pady=(14, 8))
@@ -2782,12 +3061,12 @@ class PrinterApp:
                 bed_temp=60, nozzle_temp=200,
                 vectors=self.model_vectors,
             )
-            self.root.after(0, self._slicing_finished, success, output_path)
+            self.ui_queue.append(("slice_done", success, output_path))
         except Exception as e:
-            self.root.after(0, self._slicing_error, str(e))
+            self.ui_queue.append(("slice_error", str(e)))
 
     def _on_slice_progress(self, pct):
-        self.root.after(0, self._update_slice_progress, pct)
+        self.ui_queue.append(("slice_progress", pct))
 
     def _update_slice_progress(self, pct):
         self.slice_progress["value"] = pct
@@ -2823,64 +3102,104 @@ class PrinterApp:
     # ------------------------------------------------------------------
     # Connection
     # ------------------------------------------------------------------
+    def _open_connection_window(self):
+        w = self.connection_window
+        if w is not None:
+            try:
+                if w.winfo_exists():
+                    w.lift()
+                    w.focus_force()
+                    return
+            except Exception:
+                pass
+        self.connection_window = ConnectionWindow(self)
+
     def _refresh_ports(self):
-        ports = self.connection.list_available_ports()
-        self.combo_ports["values"] = ports
-        if ports:
-            self.combo_ports.set(ports[0])
-        ports_text = f"Available ports: {', '.join(ports) if ports else 'None'}"
-        self.lbl_stats.configure(text=ports_text)
+        if self.connection_window is not None:
+            try:
+                self.connection_window.refresh_ports()
+            except Exception:
+                pass
+        self._update_connection_status()
 
-    def _toggle_connect(self):
-        if self.connection.is_connected():
-            self._disconnect()
+    def _update_connection_status(self):
+        conn = self.connection
+        if conn.is_connected():
+            transport = "Bluetooth" if conn.transport == "bluetooth" else "Wi-Fi"
+            self.lbl_status.configure(text=f"●  Connected · {transport}",
+                                      fg=self.c["success"])
+            self.lbl_stats.configure(text=conn.port or "")
+            self.btn_disconnect.set_disabled(False)
         else:
-            self._connect()
+            self.lbl_status.configure(text="●  Disconnected",
+                                      fg=self.c["danger"])
+            self.lbl_stats.configure(text="No connection yet")
+            self.btn_disconnect.set_disabled(True)
+        if self.connection_window is not None:
+            try:
+                self.connection_window.sync_status()
+            except Exception:
+                pass
 
-    def _connect(self):
-        port = self.combo_ports.get()
-        if not port:
-            messagebox.showerror("Error", "No COM port selected")
+    def connect_bluetooth(self, port, baud):
+        if self.is_connecting:
             return
-        try:
-            baud = int(self.entry_baud.get())
-        except ValueError:
-            messagebox.showerror("Error", "Invalid baud rate")
-            return
+        self._begin_connect(
+            lambda: self.connection.connect_bluetooth(port, baudrate=baud))
 
+    def connect_wifi(self, host, port):
+        if self.is_connecting:
+            return
+        self._begin_connect(
+            lambda: self.connection.connect_wifi(host, port))
+
+    def _begin_connect(self, action):
         self.is_connecting = True
         self.spinner.start()
-        self.btn_connect.set_disabled(True)
-        self.lbl_status.configure(text="●  Connecting...", fg=self.c["text_soft"])
-        self.root.update()
+        self.lbl_status.configure(text="●  Connecting...",
+                                  fg=self.c["warning"])
+        self.root.update_idletasks()
 
-        def do_connect():
-            success, message = self.connection.connect(port, baudrate=baud)
-            self.root.after(0, lambda: self._connect_finished(success, message))
+        def worker():
+            try:
+                success, message = action()
+            except Exception as e:
+                success, message = False, str(e)
+            self.ui_queue.append(("connection_result", success, message))
 
-        threading.Thread(target=do_connect, daemon=True).start()
+        threading.Thread(target=worker, daemon=True).start()
 
-    def _connect_finished(self, success, message):
+    def _connection_result(self, success, message):
         self.is_connecting = False
         self.spinner.stop()
-        self.btn_connect.set_disabled(False)
+        self._log(message)
         if success:
-            self.btn_connect.configure(text="Disconnect", bg=self.c["danger"], icon="🔌")
-            self.lbl_status.configure(text="●  Connected", fg=self.c["success"])
-            self._log(message)
-            self.connection.send("M105")
+            self._update_connection_status()
+            try:
+                self.connection.send("M105")
+            except Exception:
+                pass
+            if self.connection_window is not None:
+                try:
+                    self.connection_window.on_result(True, message)
+                except Exception:
+                    pass
         else:
-            self.btn_connect.configure(text="Connect", bg=self.c["primary"], icon="🔌")
-            self.lbl_status.configure(text="●  Connection failed", fg=self.c["danger"])
-            self._log(message)
-            messagebox.showerror("Connection Failed", message)
+            self.lbl_status.configure(text="●  Connection failed",
+                                      fg=self.c["danger"])
+            if self.connection_window is not None:
+                try:
+                    self.connection_window.on_result(False, message)
+                except Exception:
+                    pass
+            else:
+                messagebox.showerror("Connection Failed", message)
 
     def _disconnect(self):
         self.sender.stop()
         success, message = self.connection.disconnect()
-        self.btn_connect.configure(text="Connect", bg=self.c["primary"], icon="🔌")
-        self.lbl_status.configure(text="●  Disconnected", fg=self.c["danger"])
         self._log(message)
+        self._update_connection_status()
 
     # ------------------------------------------------------------------
     # Print handlers
@@ -2909,7 +3228,7 @@ class PrinterApp:
 
     def _run_print(self, filepath):
         success = self.sender.send_file(filepath)
-        self.root.after(0, self._print_finished, success)
+        self.ui_queue.append(("print_done", success))
 
     def _stop_print(self):
         self.sender.stop()
@@ -2957,6 +3276,9 @@ class PrinterApp:
     def _on_response_received(self, line):
         self.ui_queue.append(("response", line))
 
+    def _on_connection_lost(self):
+        self.ui_queue.append(("connection_lost",))
+
     def _poll_ui_queue(self):
         while self.ui_queue:
             msg = self.ui_queue.pop(0)
@@ -2967,6 +3289,19 @@ class PrinterApp:
                 self.progress["maximum"] = total
                 self.progress["value"] = current
                 self.lbl_progress.configure(text=f"Printing {current}/{total}")
+            elif msg[0] == "connection_result":
+                self._connection_result(msg[1], msg[2])
+            elif msg[0] == "slice_progress":
+                self._update_slice_progress(msg[1])
+            elif msg[0] == "slice_done":
+                self._slicing_finished(msg[1], msg[2])
+            elif msg[0] == "slice_error":
+                self._slicing_error(msg[1])
+            elif msg[0] == "print_done":
+                self._print_finished(msg[1])
+            elif msg[0] == "connection_lost":
+                self._log("Connection lost.")
+                self._update_connection_status()
         self.root.after(100, self._poll_ui_queue)
 
     def _log(self, message):

@@ -1,179 +1,234 @@
 """
-Bluetooth Serial connection handler for 3D Printer EXE.
+Printer connection handler for the 3D Printer Controller.
 
-The ESP32 creates a Bluetooth Serial (SPP) connection. After pairing with
-Windows, it appears as a virtual COM port (e.g., COM5). This module wraps
-pyserial to connect, send commands, and read responses over Bluetooth.
+Supports two transports:
+  * Bluetooth Classic SPP - appears as a virtual COM port after pairing.
+  * Wi-Fi - a plain TCP socket to the ESP32 (default port 8888).
+
+The rest of the app talks to this class the same way for both transports.
 """
 
-import serial
-import serial.tools.list_ports
+import socket
 import threading
 import time
 
+import serial
+import serial.tools.list_ports
 
-class BluetoothPrinterConnection:
+
+class PrinterConnection:
     def __init__(self):
         self.serial = None
-        self.port = None
+        self.sock = None
+        self.transport = None          # "bluetooth" | "wifi"
+        self.port = None               # COM port or host:port
         self.baudrate = 115200
         self.connected = False
         self.lock = threading.Lock()
         self.read_thread = None
         self.stop_reading = False
-        self.on_response_callback = None  # callback function for incoming lines
-        self._latest_response = None      # thread-safe latest line from reader
+        self.on_response_callback = None
+        self.on_disconnect_callback = None
+        self._latest_response = None
         self._response_lock = threading.Lock()
+        self._disconnect_notified = False
 
     # ------------------------------------------------------------------
-    # Port discovery
+    # Discovery
     # ------------------------------------------------------------------
     @staticmethod
     def list_available_ports():
-        """Return list of available serial port device names."""
-        ports = serial.tools.list_ports.comports()
-        return [p.device for p in ports]
+        """Return serial port names (COM5, ...)."""
+        return [p.device for p in serial.tools.list_ports.comports()]
+
+    @staticmethod
+    def list_port_details():
+        """Return (device, description) pairs for the connection dialog."""
+        return [(p.device, p.description or "Serial port")
+                for p in serial.tools.list_ports.comports()]
 
     @staticmethod
     def find_bluetooth_ports():
-        """
-        Try to guess which ports are Bluetooth SPP ports.
-        Returns list of port names that look like Bluetooth.
-        (Windows usually names them COMx; we return all and let user choose.)
-        """
-        return BluetoothPrinterConnection.list_available_ports()
+        """Best-effort list of ports that look like Bluetooth SPP."""
+        return [p.device for p in serial.tools.list_ports.comports()]
 
     # ------------------------------------------------------------------
-    # Connect / Disconnect
+    # Connect / disconnect
     # ------------------------------------------------------------------
-    def connect(self, port, baudrate=115200, timeout=2):
-        """Open the Bluetooth COM port."""
+    def connect_bluetooth(self, port, baudrate=115200, timeout=2):
         if self.connected:
             return True, "Already connected"
-
         try:
             self.serial = serial.Serial(
-                port=port,
-                baudrate=baudrate,
-                timeout=timeout,
-                write_timeout=timeout,
-            )
+                port=port, baudrate=baudrate,
+                timeout=0.25, write_timeout=timeout)
+            self.transport = "bluetooth"
             self.port = port
             self.baudrate = baudrate
             self.connected = True
-            self.stop_reading = False
-            self._latest_response = None
-
-            # Start background reader thread
-            self.read_thread = threading.Thread(target=self._read_loop, daemon=True)
-            self.read_thread.start()
-
-            return True, f"Connected to {port}"
-        except serial.SerialException as e:
-            self.connected = False
+            self._start_reader()
+            return True, f"Connected to {port} (Bluetooth)"
+        except Exception as e:
             self.serial = None
-            return False, f"Failed to connect to {port}: {e}"
+            self.connected = False
+            return False, f"Bluetooth connection failed: {e}"
 
-    def disconnect(self):
-        """Close the Bluetooth COM port."""
-        self.stop_reading = True
-        if self.read_thread and self.read_thread.is_alive():
-            self.read_thread.join(timeout=2)
-
-        if self.serial:
+    def connect_wifi(self, host, port=8888, timeout=4):
+        if self.connected:
+            return True, "Already connected"
+        host = (host or "").strip()
+        if not host:
+            return False, "Enter the ESP32 IP address"
+        try:
+            port = int(port)
+            self.sock = socket.create_connection((host, port), timeout=timeout)
+            self.sock.settimeout(0.3)
             try:
-                self.serial.close()
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except Exception:
                 pass
-            self.serial = None
+            self.transport = "wifi"
+            self.port = f"{host}:{port}"
+            self.connected = True
+            self._start_reader()
+            return True, f"Connected to {host}:{port} (Wi-Fi)"
+        except Exception as e:
+            try:
+                if self.sock:
+                    self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+            self.connected = False
+            return False, f"Wi-Fi connection failed: {e}"
 
+    # Backwards-compatible alias used by older code paths.
+    def connect(self, port, baudrate=115200, timeout=2):
+        return self.connect_bluetooth(port, baudrate, timeout)
+
+    def _start_reader(self):
+        self.stop_reading = False
+        self._disconnect_notified = False
+        self._latest_response = None
+        self.read_thread = threading.Thread(target=self._read_loop, daemon=True)
+        self.read_thread.start()
+
+    def _notify_disconnect(self):
+        if self._disconnect_notified:
+            return
+        self._disconnect_notified = True
+        if self.on_disconnect_callback:
+            try:
+                self.on_disconnect_callback()
+            except Exception:
+                pass
+
+    def disconnect(self):
+        self.stop_reading = True
         self.connected = False
+        if self.read_thread and self.read_thread.is_alive():
+            self.read_thread.join(timeout=1.5)
+        try:
+            if self.serial:
+                self.serial.close()
+        except Exception:
+            pass
+        try:
+            if self.sock:
+                self.sock.close()
+        except Exception:
+            pass
+        self.serial = None
+        self.sock = None
+        self.connected = False
+        self.transport = None
         self.port = None
         with self._response_lock:
             self._latest_response = None
         return True, "Disconnected"
 
     # ------------------------------------------------------------------
-    # Send / Receive
+    # Send / receive
     # ------------------------------------------------------------------
     def send(self, command):
-        """
-        Send a command string to the ESP32 over Bluetooth.
-        Returns (success, message).
-        """
-        if not self.connected or not self.serial:
+        if not self.connected:
             return False, "Not connected"
-
+        line = command.strip() + "\n"
         try:
             with self.lock:
-                line = command.strip() + "\n"
-                self.serial.write(line.encode("utf-8"))
-                self.serial.flush()
+                if self.transport == "bluetooth" and self.serial:
+                    self.serial.write(line.encode("utf-8"))
+                    self.serial.flush()
+                elif self.transport == "wifi" and self.sock:
+                    self.sock.sendall(line.encode("utf-8"))
             return True, "Sent"
-        except serial.SerialException as e:
+        except Exception as e:
             self.connected = False
+            self._notify_disconnect()
             return False, f"Send error: {e}"
 
     def send_and_wait(self, command, expected="ok", timeout=10):
-        """
-        Send a command and wait for a specific response line.
-        Useful for flow control (send G-code line, wait for 'ok').
-        """
         if not self.connected:
             return False, "Not connected"
-
         self.send(command)
-
         deadline = time.time() + timeout
         while time.time() < deadline:
             response = self.read_line_nonblocking()
             if response and expected in response:
                 return True, response
+            if not self.connected:
+                break
             time.sleep(0.01)
-
         return False, f"Timeout waiting for '{expected}'"
 
     def read_line_nonblocking(self):
-        """
-        Return the most recent line received from the reader thread,
-        then clear it so it isn't returned again.
-        """
         with self._response_lock:
             response = self._latest_response
             self._latest_response = None
         return response
 
     # ------------------------------------------------------------------
-    # Internal reader thread
+    # Reader thread
     # ------------------------------------------------------------------
     def _read_loop(self):
-        """Background thread: continuously read lines from Bluetooth."""
         buffer = ""
-        while not self.stop_reading and self.serial:
+        while not self.stop_reading and self.connected:
+            data = None
             try:
-                data = self.serial.read(self.serial.in_waiting or 1)
-                if not data:
-                    time.sleep(0.01)
-                    continue
-                buffer += data.decode("utf-8", errors="replace")
-
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
-                    line = line.strip("\r")
-                    if line:
-                        if self.on_response_callback:
-                            self.on_response_callback(line)
-                        with self._response_lock:
-                            self._latest_response = line
-            except serial.SerialException:
-                break
+                if self.transport == "bluetooth" and self.serial:
+                    waiting = self.serial.in_waiting
+                    data = self.serial.read(waiting or 1)
+                elif self.transport == "wifi" and self.sock:
+                    data = self.sock.recv(4096)
+                    if data == b"":
+                        break
+            except socket.timeout:
+                continue
             except Exception:
                 break
 
-        self.connected = False
+            if not data:
+                time.sleep(0.01)
+                continue
+            buffer += data.decode("utf-8", errors="replace")
+            while "\n" in buffer:
+                line, buffer = buffer.split("\n", 1)
+                line = line.strip("\r")
+                if not line:
+                    continue
+                if self.on_response_callback:
+                    self.on_response_callback(line)
+                with self._response_lock:
+                    self._latest_response = line
 
-    # ------------------------------------------------------------------
-    # Status
-    # ------------------------------------------------------------------
+        was_connected = self.connected
+        self.connected = False
+        if was_connected and not self.stop_reading:
+            self._notify_disconnect()
+
     def is_connected(self):
         return self.connected
+
+
+# Old name kept so imports elsewhere do not break.
+BluetoothPrinterConnection = PrinterConnection
