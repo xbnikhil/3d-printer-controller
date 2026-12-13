@@ -19,7 +19,7 @@ Every push to `main` automatically builds a fresh EXE via GitHub Actions and pub
 - **Bright light UI** with an 8px rounded window shell and segmented tab bar (Home / Upload / Preview / Print)
 - **Native window behaviour** — resize, Aero Snap, Windows 11 Snap Layouts, native minimize / maximize
 - **Crisp high-DPI rendering** — native pixels and scaled layout on 125% / 150% displays
-- **GPU-accelerated 3D viewer** — OpenGL full-detail rendering, 4x MSAA, free 360° trackball orbit, smooth zoom / pan / spin
+- **GPU-accelerated 3D viewer** — OpenGL full-detail rendering, 4x MSAA, free 360° trackball orbit, smooth zoom / pan / spin, model color swatches + custom color
 - **Drag & drop** — drop an STL / OBJ / 3MF / G-code file straight onto the window
 - **Dense mesh support** — full detail on GPU; vertex-clustered fallback for machines without OpenGL
 - **Upload & slice** STL, OBJ and 3MF models, including multi-part 3MF project files

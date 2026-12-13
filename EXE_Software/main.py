@@ -5,7 +5,7 @@ Unified Upload + 3D Preview + Print + Built-in Slicer
 """
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, colorchooser
 import tkinter.font as tkfont
 import threading
 import sys
@@ -724,6 +724,59 @@ class RoundedCard(tk.Canvas):
         round_rect(self, s(2), s(2), w - s(4), h - s(4), self._radius,
                    fill=self._bg, outline=self._border, width=1, tags="decor")
         self.tag_lower("decor")
+
+
+# ======================================================================
+# Color swatch
+# ======================================================================
+class ColorSwatch(tk.Canvas):
+    def __init__(self, parent, color, command, bg, size=28, radius=8):
+        super().__init__(parent, width=s(size), height=s(size),
+                         bg=bg, bd=0, highlightthickness=0)
+        self._color = color
+        self._command = command
+        self._bg = bg
+        self._radius = s(radius)
+        self._selected = False
+        self._over = False
+        self.bind("<Button-1>", lambda e: self._command(self._color))
+        self.bind("<Enter>", self._enter)
+        self.bind("<Leave>", self._leave)
+        self.bind("<Configure>", lambda e: self._draw())
+        try:
+            tk.Canvas.configure(self, cursor="hand2")
+        except Exception:
+            pass
+        self._draw()
+
+    def set_selected(self, selected):
+        self._selected = selected
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 4:
+            return
+        pal = Design.palette()
+        fill = Design.lighten(self._color, 16) if self._over else self._color
+        outline = pal["primary"] if self._selected else pal["border_light"]
+        width = 3 if self._selected else 1
+        round_rect(self, 2, 2, w - 2, h - 2, self._radius,
+                   fill=fill, outline=outline, width=width)
+        if self._selected:
+            mark = "#ffffff" if not Design.is_light(self._color) else "#123044"
+            self.create_line(w * 0.30, h * 0.52, w * 0.45, h * 0.68,
+                             w * 0.72, h * 0.34, fill=mark,
+                             width=max(2, s(2)), capstyle=tk.ROUND)
+
+    def _enter(self, e):
+        self._over = True
+        self._draw()
+
+    def _leave(self, e):
+        self._over = False
+        self._draw()
 
 
 # ======================================================================
@@ -1557,6 +1610,21 @@ class MeshViewer(tk.Frame):
 
     def reset(self):
         self._reset_view()
+        self._schedule_render(hq=True)
+
+    def set_accent(self, rgb):
+        self.accent = np.array(rgb, dtype=np.float32)
+        self.rim = (self.accent
+                    + (255.0 - self.accent) * 0.55).clip(0, 255)
+        if self._gpu:
+            try:
+                prog = self._gpu["prog"]
+                prog["u_accent"].write(
+                    (self.accent / 255.0).astype("f4").tobytes())
+                prog["u_rim"].write(
+                    (self.rim / 255.0).astype("f4").tobytes())
+            except Exception:
+                pass
         self._schedule_render(hq=True)
 
     def zoom_in(self):
@@ -2526,6 +2594,17 @@ class PrinterApp:
         self.stl_filename = None
         self.model_vectors = None
         self.gcode_path = None
+        self.model_color = (44, 160, 122)
+        self.model_palette = [
+            ("#2ca07a", (44, 160, 122)),   # emerald
+            ("#3b82f6", (59, 130, 246)),   # blue
+            ("#f97316", (249, 115, 22)),   # orange
+            ("#ef4444", (239, 68, 68)),    # red
+            ("#a855f7", (168, 85, 247)),   # purple
+            ("#eab308", (234, 179, 8)),    # gold
+            ("#64748b", (100, 116, 139)),  # steel
+            ("#0f172a", (15, 23, 42)),     # graphite
+        ]
         self.lbl_preview_title = None
 
         self.ui_queue = []
@@ -2921,7 +3000,8 @@ class PrinterApp:
         self.lbl_model_name = tk.Label(self.info_card, text="No model loaded",
                                        bg=self.c["card"], fg=self.c["text"],
                                        font=("Segoe UI", 11, "bold"),
-                                       justify="left", wraplength=s(200))
+                                       justify="left", anchor="w",
+                                       wraplength=s(200))
         self.lbl_model_name.pack(anchor="w", padx=s(18), pady=(s(18), s(8)),
                                  fill="x")
         self.lbl_model_dims = tk.Label(self.info_card, text="Size: -- × -- × -- mm",
@@ -2966,10 +3046,9 @@ class PrinterApp:
                                    highlightthickness=1, bd=0)
         self.plot_frame.pack(fill="both", expand=True)
 
-        accent = (44, 160, 122) if Design.is_light(self.c["surface"]) else (96, 165, 250)
         self.viewer = MeshViewer(self.plot_frame, bg=self.c["surface"],
                                  bg_bottom=self.c["viewer_bottom"],
-                                 accent=accent)
+                                 accent=self.model_color)
         self.viewer.pack(fill="both", expand=True)
 
         # Bottom controls
@@ -3007,6 +3086,28 @@ class PrinterApp:
                               bg=self.c["card"], fg=self.c["text"],
                               height=34, radius=8, parent_bg=self.c["surface"])
             b.pack(fill="x", padx=14, pady=4)
+
+        tk.Label(self.controls_panel, text="MODEL COLOR",
+                 bg=self.c["surface"], fg=self.c["primary"],
+                 font=("Segoe UI", 10, "bold")).pack(
+                     anchor="w", padx=18, pady=(20, 6))
+        swatch_frame = tk.Frame(self.controls_panel, bg=self.c["surface"])
+        swatch_frame.pack(padx=s(8))
+        self.color_swatches = []
+        for index, (hex_color, rgb) in enumerate(self.model_palette):
+            sw = ColorSwatch(
+                swatch_frame, hex_color,
+                lambda c, r=rgb: self._set_model_color(r),
+                bg=self.c["surface"], size=26)
+            sw.grid(row=index // 4, column=index % 4, padx=2, pady=2)
+            sw.set_selected(tuple(rgb) == tuple(self.model_color))
+            self.color_swatches.append((sw, rgb))
+        RoundedButton(self.controls_panel, text="Custom…",
+                      command=self._pick_model_color,
+                      bg=self.c["card"], fg=self.c["text"],
+                      height=30, radius=8,
+                      parent_bg=self.c["surface"]).pack(
+                          fill="x", padx=14, pady=(8, 4))
 
         self._draw_empty_volume()
 
@@ -3635,6 +3736,21 @@ class PrinterApp:
             self.btn_wire.configure(bg=self.c["primary"], fg="#ffffff")
         else:
             self.btn_wire.configure(bg=self.c["card"], fg=self.c["text"])
+
+    def _set_model_color(self, rgb):
+        self.model_color = tuple(int(v) for v in rgb)
+        if hasattr(self, "viewer"):
+            self.viewer.set_accent(self.model_color)
+        for swatch, color in getattr(self, "color_swatches", []):
+            swatch.set_selected(tuple(color) == self.model_color)
+
+    def _pick_model_color(self):
+        initial = "#%02x%02x%02x" % self.model_color
+        result = colorchooser.askcolor(
+            color=initial, title="Model color",
+            parent=self.root)
+        if result and result[0]:
+            self._set_model_color(result[0])
 
     def _rotate_3d(self):
         self._toggle_spin()
