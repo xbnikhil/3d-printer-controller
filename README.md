@@ -23,7 +23,7 @@ Every push to `main` automatically builds a fresh EXE via GitHub Actions and pub
 - **Drag & drop** — drop an STL / OBJ / 3MF / G-code file straight onto the window
 - **Dense mesh support** — full detail on GPU; vertex-clustered fallback for machines without OpenGL
 - **Upload & slice** STL, OBJ and 3MF models, including multi-part 3MF project files
-- **Bluetooth SPP or Wi-Fi TCP printing** with live console, progress, pause / resume / stop
+- **Bluetooth SPP, Wi-Fi TCP or USB cable printing** with live console, progress, pause / resume / stop
 - **Standalone EXE** — download and run, no Python install required
 
 ## How It Works

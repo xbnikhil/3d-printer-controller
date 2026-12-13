@@ -765,7 +765,90 @@ class StatusPill(tk.Canvas):
 
 
 # ======================================================================
-# Connection window (Bluetooth / Wi-Fi)
+# Port selector — explicit dropdown menu (reliable on Windows)
+# ======================================================================
+class PortSelector(tk.Frame):
+    def __init__(self, parent, app, on_change, prefer=(), width=300):
+        super().__init__(parent, bg=app.c["surface"])
+        self.app = app
+        self.c = app.c
+        self.on_change = on_change
+        self.prefer = tuple(k.lower() for k in prefer)
+        self._map = {}
+        self._selected = None
+        self.btn = RoundedButton(
+            self, text="Choose port  ▾", icon="🔌",
+            command=self._show_menu, bg=self.c["card"], fg=self.c["text"],
+            height=36, radius=8, padx=12, width=width)
+        self.btn.pack(anchor="w")
+        self.menu = tk.Menu(
+            self, tearoff=0, bg=self.c["surface"], fg=self.c["text"],
+            activebackground=self.c["primary"], activeforeground="#ffffff",
+            font=Design.FONT_BODY)
+
+    def set_ports(self, details):
+        previous = self.selected_device
+        self._map = {}
+        self.menu.delete(0, "end")
+        preferred = None
+        previous_label = None
+        for device, desc in details:
+            desc = (desc or "Serial port").strip()
+            label = f"{device} — {desc}"
+            self._map[label] = (device, desc)
+            self.menu.add_command(
+                label=label, command=lambda l=label: self._select(l))
+            if previous_label is None and device == previous:
+                previous_label = label
+            if preferred is None and any(k in desc.lower() for k in self.prefer):
+                preferred = label
+        best = previous_label or preferred
+        if best is None and self._map:
+            best = next(iter(self._map))
+        if best:
+            self._select(best)
+        else:
+            self._selected = None
+            self.btn.configure(text="No ports found  ▾")
+            self.on_change(None, "")
+
+    def select_device(self, device):
+        for label, (dev, desc) in self._map.items():
+            if dev == device:
+                self._select(label)
+                return True
+        return False
+
+    def _select(self, label):
+        self._selected = label
+        device, desc = self._map.get(label, (label, ""))
+        short = label if len(label) <= 36 else label[:35] + "…"
+        self.btn.configure(text=f"{short}  ▾")
+        self.on_change(device, desc)
+
+    def _show_menu(self):
+        if not self._map:
+            self.on_change(None, "")
+            return
+        try:
+            x = self.btn.winfo_rootx()
+            y = self.btn.winfo_rooty() + self.btn.winfo_height()
+            self.menu.tk_popup(x, y)
+        finally:
+            try:
+                self.menu.grab_release()
+            except Exception:
+                pass
+
+    @property
+    def selected_device(self):
+        if self._selected and self._selected in self._map:
+            return self._map[self._selected][0]
+        return self._selected or ""
+
+
+# ======================================================================
+# Connection window (Bluetooth / Wi-Fi / USB)
 # ======================================================================
 class ConnectionWindow(tk.Toplevel):
     def __init__(self, app):
@@ -773,7 +856,6 @@ class ConnectionWindow(tk.Toplevel):
         self.app = app
         self.c = app.c
         self.mode = "bluetooth"
-        self._port_map = {}
         self.title("Printer Connection")
         self.configure(bg=self.c["bg"])
         self.resizable(False, False)
@@ -785,7 +867,7 @@ class ConnectionWindow(tk.Toplevel):
             self.iconbitmap(default=resource_path("icon.ico"))
         except Exception:
             pass
-        w, h = s(560), s(540)
+        w, h = s(600), s(600)
         self._center(w, h)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._build()
@@ -816,7 +898,7 @@ class ConnectionWindow(tk.Toplevel):
         tk.Label(outer, text="Connect to printer", bg=self.c["bg"],
                  fg=self.c["text"], font=("Segoe UI", 16, "bold")).pack(anchor="w")
         tk.Label(outer,
-                 text="Bluetooth Classic SPP or Wi-Fi TCP. USB is only for flashing.",
+                 text="Bluetooth, Wi-Fi or USB cable. Pick what is available.",
                  bg=self.c["bg"], fg=self.c["text_muted"],
                  font=Design.FONT_SMALL).pack(anchor="w", pady=(s(2), s(16)))
 
@@ -825,14 +907,20 @@ class ConnectionWindow(tk.Toplevel):
         self.btn_bt = RoundedButton(
             tabs, text="Bluetooth", command=lambda: self._switch("bluetooth"),
             bg=self.c["primary"], fg="#ffffff", icon="🔵",
-            height=38, radius=8, padx=18)
+            height=38, radius=8, padx=16)
         self.btn_bt.pack(side="left", padx=(0, s(8)))
         self.btn_wifi = RoundedButton(
             tabs, text="Wi-Fi", command=lambda: self._switch("wifi"),
             bg=self.c["surface"], fg=self.c["text_soft"], icon="📶",
-            height=38, radius=8, padx=18,
+            height=38, radius=8, padx=16,
             outline=self.c["border_light"], hover_bg=self.c["card"])
-        self.btn_wifi.pack(side="left")
+        self.btn_wifi.pack(side="left", padx=(0, s(8)))
+        self.btn_usb = RoundedButton(
+            tabs, text="USB Cable", command=lambda: self._switch("usb"),
+            bg=self.c["surface"], fg=self.c["text_soft"], icon="🔌",
+            height=38, radius=8, padx=16,
+            outline=self.c["border_light"], hover_bg=self.c["card"])
+        self.btn_usb.pack(side="left")
 
         body = tk.Frame(outer, bg=self.c["surface"],
                         highlightbackground=self.c["border"],
@@ -847,20 +935,21 @@ class ConnectionWindow(tk.Toplevel):
                      anchor="w", padx=s(20), pady=(s(18), s(2)))
         tk.Label(self.bt_frame,
                  text="Pair “3D_Printer_ESP32” in Windows, then choose the "
-                      "Bluetooth SPP COM port. The CP2102 USB port is only for flashing.",
+                      "Bluetooth SPP COM port. Do not use CP2102 here — that "
+                      "is the USB tab.",
                  bg=self.c["surface"], fg=self.c["text_muted"],
                  font=Design.FONT_SMALL, wraplength=s(460),
                  justify="left").pack(anchor="w", padx=s(20), pady=(0, s(12)))
 
         row = tk.Frame(self.bt_frame, bg=self.c["surface"])
         row.pack(fill="x", padx=s(20))
-        tk.Label(row, text="COM Port", bg=self.c["surface"],
-                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(side="left")
-        self.combo_ports = ttk.Combobox(row, width=28, state="readonly",
-                                        font=Design.FONT_BODY)
-        self.combo_ports.pack(side="left", padx=(s(10), s(10)))
-        self.combo_ports.bind("<<ComboboxSelected>>",
-                              lambda e: self._port_selected())
+        tk.Label(row, text="Port", bg=self.c["surface"],
+                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(
+                     side="left", padx=(0, s(10)))
+        self.bt_ports = PortSelector(
+            row, self.app, self._bt_port_selected,
+            prefer=("bluetooth",), width=300)
+        self.bt_ports.pack(side="left", padx=(0, s(8)))
         self.btn_refresh = RoundedButton(
             row, text="Refresh", command=self.refresh_ports,
             bg=self.c["card"], fg=self.c["text"], height=34, radius=8,
@@ -931,6 +1020,57 @@ class ConnectionWindow(tk.Toplevel):
             icon="📶", height=42, radius=8, padx=18)
         self.btn_connect_wifi.pack(anchor="w", padx=s(20), pady=(s(16), s(18)))
 
+        # USB cable panel
+        self.usb_frame = tk.Frame(body, bg=self.c["surface"])
+        tk.Label(self.usb_frame, text="USB Cable (CP2102)",
+                 bg=self.c["surface"], fg=self.c["text"],
+                 font=("Segoe UI", 12, "bold")).pack(
+                     anchor="w", padx=s(20), pady=(s(18), s(2)))
+        tk.Label(self.usb_frame,
+                 text="Connect the ESP32 with a USB data cable and choose the "
+                      "CP210x / USB serial port. Close Arduino Serial Monitor first.",
+                 bg=self.c["surface"], fg=self.c["text_muted"],
+                 font=Design.FONT_SMALL, wraplength=s(460),
+                 justify="left").pack(anchor="w", padx=s(20), pady=(0, s(12)))
+
+        usb_row = tk.Frame(self.usb_frame, bg=self.c["surface"])
+        usb_row.pack(fill="x", padx=s(20))
+        tk.Label(usb_row, text="Port", bg=self.c["surface"],
+                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(
+                     side="left", padx=(0, s(10)))
+        self.usb_ports = PortSelector(
+            usb_row, self.app, self._usb_port_selected,
+            prefer=("cp210", "silicon labs", "ch340", "usb serial",
+                    "usb-serial", "ftdi"), width=300)
+        self.usb_ports.pack(side="left", padx=(0, s(8)))
+        self.btn_usb_refresh = RoundedButton(
+            usb_row, text="Refresh", command=self.refresh_ports,
+            bg=self.c["card"], fg=self.c["text"], height=34, radius=8,
+            padx=12)
+        self.btn_usb_refresh.pack(side="left")
+
+        usb_row2 = tk.Frame(self.usb_frame, bg=self.c["surface"])
+        usb_row2.pack(fill="x", padx=s(20), pady=(s(12), 0))
+        tk.Label(usb_row2, text="Baud rate", bg=self.c["surface"],
+                 fg=self.c["text_soft"], font=Design.FONT_BODY).pack(side="left")
+        self.entry_usb_baud = self._entry(usb_row2, width=10)
+        self.entry_usb_baud.insert(0, "115200")
+        self.entry_usb_baud.pack(side="left", padx=(s(10), 0))
+
+        self.lbl_usb_ports = tk.Label(
+            self.usb_frame, text="", bg=self.c["surface"],
+            fg=self.c["text_muted"], font=Design.FONT_SMALL,
+            wraplength=s(460), justify="left")
+        self.lbl_usb_ports.pack(anchor="w", padx=s(20), pady=(s(8), 0),
+                                fill="x")
+
+        self.btn_connect_usb = RoundedButton(
+            self.usb_frame, text="Connect USB",
+            command=self.connect, bg=self.c["primary"], fg="#ffffff",
+            icon="🔌", height=42, radius=8, padx=18)
+        self.btn_connect_usb.pack(anchor="w", padx=s(20),
+                                  pady=(s(16), s(18)))
+
         # Shared status
         status = tk.Frame(outer, bg=self.c["card"],
                           highlightbackground=self.c["border"],
@@ -949,68 +1089,69 @@ class ConnectionWindow(tk.Toplevel):
 
     def _switch(self, mode):
         self.mode = mode
-        if mode == "bluetooth":
-            self.wifi_frame.pack_forget()
-            self.bt_frame.pack(fill="both", expand=True)
-            self.btn_bt.configure(bg=self.c["primary"], fg="#ffffff",
-                                  outline=self.c["primary"],
-                                  hover_bg=self.c["primary_hover"])
-            self.btn_wifi.configure(bg=self.c["surface"],
-                                    fg=self.c["text_soft"],
-                                    outline=self.c["border_light"],
-                                    hover_bg=self.c["card"])
-        else:
-            self.bt_frame.pack_forget()
-            self.wifi_frame.pack(fill="both", expand=True)
-            self.btn_wifi.configure(bg=self.c["primary"], fg="#ffffff",
-                                    outline=self.c["primary"],
-                                    hover_bg=self.c["primary_hover"])
-            self.btn_bt.configure(bg=self.c["surface"],
-                                  fg=self.c["text_soft"],
-                                  outline=self.c["border_light"],
-                                  hover_bg=self.c["card"])
+        frames = {"bluetooth": self.bt_frame, "wifi": self.wifi_frame,
+                  "usb": self.usb_frame}
+        buttons = {"bluetooth": self.btn_bt, "wifi": self.btn_wifi,
+                   "usb": self.btn_usb}
+        for key, frame in frames.items():
+            frame.pack_forget()
+        frames[mode].pack(fill="both", expand=True)
+        for key, btn in buttons.items():
+            if key == mode:
+                btn.configure(bg=self.c["primary"], fg="#ffffff",
+                              outline=self.c["primary"],
+                              hover_bg=self.c["primary_hover"])
+            else:
+                btn.configure(bg=self.c["surface"], fg=self.c["text_soft"],
+                              outline=self.c["border_light"],
+                              hover_bg=self.c["card"])
 
     def refresh_ports(self):
         details = self.app.connection.list_port_details()
-        self._port_map = {}
-        labels = []
-        preferred = None
-        for device, desc in details:
-            desc = (desc or "Serial port").strip()
-            label = f"{device} — {desc[:45]}"
-            labels.append(label)
-            self._port_map[label] = device
-            if preferred is None and "bluetooth" in desc.lower():
-                preferred = label
-        self.combo_ports["values"] = labels
-        if labels:
-            self.combo_ports.set(preferred or labels[0])
-        else:
-            self.combo_ports.set("")
-        self._port_selected()
+        self.bt_ports.set_ports(details)
+        self.usb_ports.set_ports(details)
 
-    def _port_selected(self):
-        label = self.combo_ports.get().strip()
-        device = self._port_map.get(label, label)
-        low = label.lower()
-        if not label:
+    def _bt_port_selected(self, device, desc):
+        low = (desc or "").lower()
+        if not device:
             self.lbl_ports.configure(
                 text="No serial ports. Pair “3D_Printer_ESP32” in Windows, "
                      "then refresh.", fg=self.c["text_muted"])
         elif any(k in low for k in ("cp210", "silicon labs", "ch340",
                                     "ftdi", "usb serial", "usb-serial")):
             self.lbl_ports.configure(
-                text=f"{device} is the USB flashing port. Disconnect it in "
-                     "Arduino IDE and use the Bluetooth SPP port for wireless "
-                     "printing.", fg=self.c["warning"])
+                text=f"{device} is the USB flashing port. Use the Bluetooth "
+                     "SPP port for Bluetooth, or switch to the USB tab.",
+                fg=self.c["warning"])
         elif "bluetooth" in low:
             self.lbl_ports.configure(
                 text=f"{device} looks like the Bluetooth SPP port.",
                 fg=self.c["success"])
         else:
             self.lbl_ports.configure(
-                text=f"{device} selected. For wireless printing use the "
-                     "Bluetooth SPP port, not CP2102.", fg=self.c["text_muted"])
+                text=f"{device} selected. For Bluetooth use the SPP port.",
+                fg=self.c["text_muted"])
+
+    def _usb_port_selected(self, device, desc):
+        low = (desc or "").lower()
+        if not device:
+            self.lbl_usb_ports.configure(
+                text="No serial ports. Plug in the ESP32 with a USB data "
+                     "cable, then refresh.", fg=self.c["text_muted"])
+        elif "bluetooth" in low:
+            self.lbl_usb_ports.configure(
+                text=f"{device} is a Bluetooth SPP port. For USB pick the "
+                     "CP210x / USB serial port.", fg=self.c["warning"])
+        elif any(k in low for k in ("cp210", "silicon labs", "ch340",
+                                    "ftdi", "usb serial", "usb-serial")):
+            self.lbl_usb_ports.configure(
+                text=f"{device} looks like the USB serial port. Close "
+                     "Arduino Serial Monitor before connecting.",
+                fg=self.c["success"])
+        else:
+            self.lbl_usb_ports.configure(
+                text=f"{device} selected. If it fails, pick CP210x.",
+                fg=self.c["text_muted"])
 
     def detect_ports(self):
         if self.app.connection.is_connected():
@@ -1023,7 +1164,8 @@ class ConnectionWindow(tk.Toplevel):
 
         def work():
             try:
-                found = self.app.connection.find_printer_ports()
+                found = self.app.connection.find_printer_ports(
+                    bluetooth_only=True)
             except Exception:
                 found = []
             self.app.ui_queue.append(("bt_found", found))
@@ -1039,31 +1181,19 @@ class ConnectionWindow(tk.Toplevel):
                      "port, then retry. PIN: 1234.", fg=self.c["danger"])
             return
         device, desc = found[0]
-        label = None
-        for text, dev in self._port_map.items():
-            if dev == device:
-                label = text
-                break
-        if label is None:
+        if not self.bt_ports.select_device(device):
             self.refresh_ports()
-            for text, dev in self._port_map.items():
-                if dev == device:
-                    label = text
-                    break
-        if label:
-            self.combo_ports.set(label)
+            self.bt_ports.select_device(device)
         self.lbl_ports.configure(
             text=f"ESP32 found on {device}. Click Connect Bluetooth.",
             fg=self.c["success"])
-        self._port_selected()
 
     def connect(self):
         if self.app.connection.is_connected():
             self.app._disconnect()
             return
         if self.mode == "bluetooth":
-            label = self.combo_ports.get().strip()
-            port = self._port_map.get(label, label)
+            port = self.bt_ports.selected_device
             if not port:
                 self.lbl_state.configure(text="●  Select a COM port",
                                          fg=self.c["danger"])
@@ -1076,6 +1206,20 @@ class ConnectionWindow(tk.Toplevel):
                 return
             self.set_busy(True)
             self.app.connect_bluetooth(port, baud)
+        elif self.mode == "usb":
+            port = self.usb_ports.selected_device
+            if not port:
+                self.lbl_state.configure(text="●  Select the USB port",
+                                         fg=self.c["danger"])
+                return
+            try:
+                baud = int(self.entry_usb_baud.get().strip())
+            except ValueError:
+                self.lbl_state.configure(text="●  Invalid baud rate",
+                                         fg=self.c["danger"])
+                return
+            self.set_busy(True)
+            self.app.connect_usb(port, baud)
         else:
             host = self.entry_host.get().strip()
             try:
@@ -1088,7 +1232,8 @@ class ConnectionWindow(tk.Toplevel):
             self.app.connect_wifi(host, port)
 
     def set_busy(self, busy):
-        for btn in (self.btn_connect, self.btn_connect_wifi):
+        for btn in (self.btn_connect, self.btn_connect_wifi,
+                    self.btn_connect_usb):
             btn.set_disabled(busy)
         if busy:
             self.lbl_state.configure(text="●  Connecting...",
@@ -1097,13 +1242,14 @@ class ConnectionWindow(tk.Toplevel):
     def sync_status(self):
         conn = self.app.connection
         if conn.is_connected():
-            transport = "Bluetooth" if conn.transport == "bluetooth" else "Wi-Fi"
+            transport = {"bluetooth": "Bluetooth", "wifi": "Wi-Fi",
+                         "usb": "USB"}.get(conn.transport, conn.transport)
             self.lbl_state.configure(
                 text=f"●  Connected · {transport} · {conn.port}",
                 fg=self.c["success"])
-            self.btn_connect.configure(text="Disconnect", bg=self.c["danger"])
-            self.btn_connect_wifi.configure(text="Disconnect",
-                                            bg=self.c["danger"])
+            for btn in (self.btn_connect, self.btn_connect_wifi,
+                        self.btn_connect_usb):
+                btn.configure(text="Disconnect", bg=self.c["danger"])
         else:
             self.lbl_state.configure(text="●  Disconnected",
                                      fg=self.c["danger"])
@@ -1111,6 +1257,8 @@ class ConnectionWindow(tk.Toplevel):
                                        bg=self.c["primary"])
             self.btn_connect_wifi.configure(text="Connect Wi-Fi",
                                             bg=self.c["primary"])
+            self.btn_connect_usb.configure(text="Connect USB",
+                                           bg=self.c["primary"])
         self.set_busy(False)
 
     def on_result(self, success, message):
@@ -2638,8 +2786,8 @@ class PrinterApp:
         self.spinner.stop()
 
         tk.Label(inner,
-                 text="The USB cable only flashes the ESP32. For printing, pair "
-                      "Bluetooth or join the ESP32 Wi-Fi access point.",
+                 text="USB works for flashing and printing. Bluetooth and "
+                      "Wi-Fi are wireless. Use Connection Setup to choose.",
                  bg=self.c["surface"], fg=self.c["text_muted"],
                  font=Design.FONT_SMALL, wraplength=s(760),
                  justify="left").pack(anchor="w", pady=(0, s(4)))
@@ -3208,7 +3356,8 @@ class PrinterApp:
     def _update_connection_status(self):
         conn = self.connection
         if conn.is_connected():
-            transport = "Bluetooth" if conn.transport == "bluetooth" else "Wi-Fi"
+            transport = {"bluetooth": "Bluetooth", "wifi": "Wi-Fi",
+                         "usb": "USB"}.get(conn.transport, conn.transport)
             self.lbl_status.configure(text=f"●  Connected · {transport}",
                                       fg=self.c["success"])
             self.lbl_stats.configure(text=conn.port or "")
@@ -3229,6 +3378,12 @@ class PrinterApp:
             return
         self._begin_connect(
             lambda: self.connection.connect_bluetooth(port, baudrate=baud))
+
+    def connect_usb(self, port, baud):
+        if self.is_connecting:
+            return
+        self._begin_connect(
+            lambda: self.connection.connect_usb(port, baudrate=baud))
 
     def connect_wifi(self, host, port):
         if self.is_connecting:

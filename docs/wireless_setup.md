@@ -111,6 +111,17 @@ You can also try the mDNS name `3dprinter.local` in the IP field.
 
 ---
 
+## 4b. Connect over USB cable (wired)
+
+1. Connect the ESP32 with a USB **data** cable.
+2. Close Arduino Serial Monitor (it locks the port).
+3. App → Connection Setup → **USB Cable**.
+4. Pick the **CP210x / Silicon Labs** port, baud `115200`.
+5. Connect USB.
+
+USB is the slowest option but useful when Bluetooth pairing fails or Wi-Fi is
+unavailable.
+
 ## 5. Connect over Bluetooth
 
 1. Power the ESP32. It advertises as **3D_Printer_ESP32**.

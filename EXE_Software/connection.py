@@ -53,7 +53,8 @@ class PrinterConnection:
         return [p.device for p in serial.tools.list_ports.comports()]
 
     @staticmethod
-    def find_printer_ports(baudrate=115200, timeout=1.6):
+    def find_printer_ports(baudrate=115200, timeout=1.6,
+                           bluetooth_only=False):
         """Probe serial/Bluetooth ports and return ones that answer M105.
 
         Windows creates several 'Standard Serial over Bluetooth link' ports.
@@ -64,6 +65,8 @@ class PrinterConnection:
         for dev, desc in PrinterConnection.list_port_details():
             low = (desc or "").lower()
             if not any(k in low for k in ("bluetooth", "serial", "spp")):
+                continue
+            if bluetooth_only and not ("bluetooth" in low or "spp" in low):
                 continue
             s = None
             try:
@@ -99,13 +102,21 @@ class PrinterConnection:
     # Connect / disconnect
     # ------------------------------------------------------------------
     def connect_bluetooth(self, port, baudrate=115200, timeout=2):
+        return self.connect_serial(port, baudrate, "bluetooth", timeout)
+
+    def connect_usb(self, port, baudrate=115200, timeout=2):
+        return self.connect_serial(port, baudrate, "usb", timeout)
+
+    def connect_serial(self, port, baudrate=115200, transport="bluetooth",
+                       timeout=2):
         if self.connected:
             return True, "Already connected"
+        label = "USB" if transport == "usb" else "Bluetooth"
         try:
             self.serial = serial.Serial(
                 port=port, baudrate=baudrate,
                 timeout=0.25, write_timeout=timeout)
-            self.transport = "bluetooth"
+            self.transport = transport
             self.port = port
             self.baudrate = baudrate
             self.connected = True
@@ -113,12 +124,17 @@ class PrinterConnection:
             ok, _ = self.send_and_wait("M105", expected="ok", timeout=2.5)
             if not ok:
                 self.disconnect()
+                if transport == "usb":
+                    return False, (
+                        "USB port opened but the ESP32 did not reply. "
+                        "Choose the CP210x USB port, close Arduino Serial "
+                        "Monitor, and try again.")
                 return False, (
                     "Bluetooth port opened but the ESP32 did not reply. "
                     "Choose the SPP port (Standard Serial over Bluetooth "
                     "link), not CP2102. If it is the SPP port, remove the "
                     "device in Windows and pair again (PIN 1234).")
-            return True, f"Connected to {port} (Bluetooth)"
+            return True, f"Connected to {port} ({label})"
         except Exception as e:
             try:
                 if self.serial:
@@ -127,7 +143,7 @@ class PrinterConnection:
                 pass
             self.serial = None
             self.connected = False
-            return False, f"Bluetooth connection failed: {e}"
+            return False, f"{label} connection failed: {e}"
 
     def connect_wifi(self, host, port=8888, timeout=4):
         if self.connected:
@@ -219,7 +235,7 @@ class PrinterConnection:
         line = command.strip() + "\n"
         try:
             with self.lock:
-                if self.transport == "bluetooth" and self.serial:
+                if self.transport in ("bluetooth", "usb") and self.serial:
                     self.serial.write(line.encode("utf-8"))
                     self.serial.flush()
                 elif self.transport == "wifi" and self.sock:
@@ -258,7 +274,7 @@ class PrinterConnection:
         while not self.stop_reading and self.connected:
             data = None
             try:
-                if self.transport == "bluetooth" and self.serial:
+                if self.transport in ("bluetooth", "usb") and self.serial:
                     waiting = self.serial.in_waiting
                     data = self.serial.read(waiting or 1)
                 elif self.transport == "wifi" and self.sock:
